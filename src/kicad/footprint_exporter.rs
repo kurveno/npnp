@@ -1,3 +1,4 @@
+use crate::cli::KicadVersion;
 use crate::error::Result;
 use crate::kicad::converter::Converter;
 use crate::kicad::footprint::*;
@@ -9,7 +10,7 @@ pub struct FootprintExporter {
 impl FootprintExporter {
     pub fn new() -> Self {
         Self {
-            converter: Converter::new(),
+            converter: Converter::new(KicadVersion::V6),
         }
     }
 

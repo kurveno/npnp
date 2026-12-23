@@ -9,7 +9,7 @@ use super::pcblib::{
     PcbLibrary, PcbModel, PcbPad, PcbRegion, PcbTrack, stable_guid,
 };
 use crate::error::{AppError, Result};
-use crate::util::{altium_model_rotation_z, nested_string, sanitize_filename, value_to_string};
+use crate::util::{nested_string, sanitize_filename, value_to_string};
 
 const FOOTPRINT_UNIT_TO_MM: f64 = 0.0254;
 const RAW_PER_MIL: f64 = 10_000.0;
@@ -27,19 +27,24 @@ const DEFAULT_PAD_SOLDER_MASK_EXPANSION_MIL: f64 = 1.969;
 /// The export path spills the model before building (see
 /// `build_pcblib_from_payload_with_model`), so a batch never holds a model per part;
 /// this entry point is for callers that already have the bytes in hand.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_pcblib_from_payload(
     payload: &Value,
     component_name: &str,
     step_bytes: Option<&[u8]>,
     models: &crate::step_model::ModelCleanup,
 ) -> Result<PcbLibrary> {
-    let step_data = step_bytes.map(|bytes| {
-        // The EasyEDA logo comes off first, then LCEDA's frame is moved onto the board
-        // plane: the model has no origin of its own to correct (see `crate::step_model`).
-        let bytes = models.clean(component_name, bytes);
-        ModelData::spill_copy(crate::step_model::place_step_on_board(bytes.as_ref()).as_ref())
-    });
+    let cleaned = step_bytes.map(|bytes| models.clean(component_name, bytes));
+    build_pcblib_from_clean_payload(payload, component_name, cleaned.as_deref())
+}
+
+pub(crate) fn build_pcblib_from_clean_payload(
+    payload: &Value,
+    component_name: &str,
+    step_bytes: Option<&[u8]>,
+) -> Result<PcbLibrary> {
+    // The model keeps the geometry EasyEDA authored; where it sits is carried by the body's
+    // model record (see `crate::model_placement`), as the Cadence export does.
+    let step_data = step_bytes.map(ModelData::spill_copy);
     build_pcblib_from_payload_with_model(payload, component_name, step_data)
 }
 
@@ -59,6 +64,8 @@ pub fn build_pcblib_from_payload_with_model(
             rotation_x: 0.0,
             rotation_y: 0.0,
             rotation_z: 0.0,
+            centre_mm: [0.0; 2],
+            bottom_mm: 0.0,
         })
     });
     let mut pads = Vec::new();
@@ -153,6 +160,9 @@ pub fn build_pcblib_from_payload_with_model(
                     hole_slot: hole_slot.max(hole),
                     hole_shape,
                     rotation,
+                    slot_rotation: value_f64(row.get(14))
+                        .filter(|value| value.is_finite())
+                        .map(normalize_angle),
                     layer_code,
                     shape,
                     polygon_points,
@@ -433,25 +443,57 @@ pub fn build_pcblib_from_payload_with_model(
         extended_primitive_information: Vec::new(),
     };
 
+    // The pads the model has to sit on, in millimetres and EasyEDA's Y-down frame.
+    let pad_refs: Vec<crate::model_placement::PadRef> = pads
+        .iter()
+        .filter(|pad| !pad.designator.trim().is_empty())
+        .map(|pad| crate::model_placement::PadRef {
+            at: [easy_units_to_mm(pad.x), easy_units_to_mm(pad.y)],
+            size: [easy_units_to_mm(pad.width), easy_units_to_mm(pad.height)],
+            hole: (pad.hole > 0.0).then(|| easy_units_to_mm(pad.hole)),
+        })
+        .collect();
+
     let mut pad_shape_regions = Vec::new();
     let mut custom_copper_regions = Vec::new();
     let mut custom_mask_regions = Vec::new();
-    // Solder mask expansions are recorded per custom pad copper region, because that is
-    // the object Altium reads them from (see `custom_mask_expansions` usage below).
+    // Keep the owning pad and its copper-region mask metadata in agreement.
     let mut custom_mask_expansions = Vec::new();
 
     for pad_raw in pads {
         let hole_mm = easy_units_to_mm(pad_raw.hole);
         let is_custom_poly =
             hole_mm <= 0.000_001 && pad_raw.custom_polygon && pad_raw.polygon_points.is_some();
-        let needs_custom_mask = hole_mm <= 0.000_001 && pad_raw.custom_polygon;
-        let (shape, width, height, rotation) = if is_custom_poly {
+        // A linked solder-layer contour overrides expansion with an explicit
+        // mask shape. Native custom pads must derive their opening from copper.
+        let needs_custom_mask = hole_mm <= 0.000_001 && pad_raw.custom_polygon && !is_custom_poly;
+        let solder_expansion_mils = if is_custom_poly {
+            pad_raw
+                .custom_mask_expansion_units
+                .unwrap_or(DEFAULT_PAD_SOLDER_MASK_EXPANSION_MIL)
+        } else {
+            DEFAULT_PAD_SOLDER_MASK_EXPANSION_MIL
+        };
+        let solder_expansion_raw = raw_from_mils(solder_expansion_mils);
+        let (anchor, diameter) = if is_custom_poly {
+            custom_pad_anchor(
+                pad_raw.polygon_points.as_deref().unwrap(),
+                RawPoint {
+                    x: pad_raw.x,
+                    y: pad_raw.y,
+                },
+            )
+        } else {
             (
-                PAD_SHAPE_ROUND,
-                CUSTOM_PAD_HOTSPOT_UNITS,
-                CUSTOM_PAD_HOTSPOT_UNITS,
+                RawPoint {
+                    x: pad_raw.x,
+                    y: pad_raw.y,
+                },
                 0.0,
             )
+        };
+        let (shape, width, height, rotation) = if is_custom_poly {
+            (PAD_SHAPE_ROUND, diameter, diameter, 0.0)
         } else {
             (
                 map_pad_shape(&pad_raw.shape, pad_raw.width, pad_raw.height),
@@ -463,17 +505,13 @@ pub fn build_pcblib_from_payload_with_model(
         push_pad(
             &mut component,
             &pad_raw,
-            pad_raw.x,
-            pad_raw.y,
+            anchor.x,
+            anchor.y,
             width,
             height,
             rotation,
             shape,
-            if is_custom_poly {
-                0
-            } else {
-                raw_from_mils(DEFAULT_PAD_SOLDER_MASK_EXPANSION_MIL)
-            },
+            solder_expansion_raw,
         );
 
         if let Some(region_outline) = pad_outline_region(&pad_raw) {
@@ -510,15 +548,15 @@ pub fn build_pcblib_from_payload_with_model(
                     is_tenting_top: false,
                     is_tenting_bottom: false,
                     is_keepout: false,
-                    additional_params: pad_shape_region_params(copper_layer_name),
+                    additional_params: custom_pad_region_params(
+                        copper_layer_name,
+                        component.pads.len(),
+                        &region_outline,
+                    ),
                 });
-                // A polygon pad has no real pad shape, so its mask opening is described by
-                // the ExtendedPrimitiveInformation entry emitted for this copper region.
-                custom_mask_expansions.push(
-                    pad_raw
-                        .custom_mask_expansion_units
-                        .unwrap_or(CUSTOM_PAD_HOTSPOT_UNITS),
-                );
+                // The region belongs to the preceding pad through its native PADINDEX.
+                // Mask expansion metadata still references the copper region primitive.
+                custom_mask_expansions.push(solder_expansion_raw);
             }
             if needs_custom_mask {
                 for (mask_layer, v7_layer_name) in mask_region_layers(pad_raw.layer_code, hole_mm) {
@@ -630,16 +668,12 @@ pub fn build_pcblib_from_payload_with_model(
     component.regions.extend(pad_shape_regions);
     component.regions.extend(custom_copper_regions);
     component.regions.extend(custom_mask_regions);
-    for (offset, expansion_units) in custom_mask_expansions.into_iter().enumerate() {
+    for (offset, expansion_raw) in custom_mask_expansions.into_iter().enumerate() {
         component
             .extended_primitive_information
             .push(PcbExtendedPrimitiveInfo {
-                // Altium derives a solder mask opening from extended primitive information
-                // only when it is attached to a copper object: its own libraries place the
-                // custom pad shape region on the copper layer and mark it with `TYPE=Mask`
-                // plus the mask expansion. Pointing this entry at the mask layer region
-                // instead leaves every polygon pad without a usable mask opening, because
-                // that region only reproduces the copper outline with no expansion.
+                // Apply expansion to the full copper contour, using the same
+                // value and precision as the owning pad's manual expansion.
                 primitive_index: custom_copper_region_start + offset,
                 object_name: "Region".to_string(),
                 params: vec![
@@ -647,7 +681,7 @@ pub fn build_pcblib_from_payload_with_model(
                     ("SOLDERMASKEXPANSIONMODE".to_string(), "Manual".to_string()),
                     (
                         "SOLDERMASKEXPANSION_MANUAL".to_string(),
-                        format!("{expansion_units:.3}mil"),
+                        format!("{:.4}mil", f64::from(expansion_raw) / RAW_PER_MIL),
                     ),
                     ("PASTEMASKEXPANSIONMODE".to_string(), "None".to_string()),
                 ],
@@ -661,6 +695,29 @@ pub fn build_pcblib_from_payload_with_model(
     {
         let model_id = stable_guid(&format!("{}|{}", component_name, model.uri));
         let model_name = choose_step_model_name(component_name, &model.title);
+        // `peek` keeps a scratch file: the library still has to embed the model after the
+        // outline has been measured.
+        let model_bytes = step_data.peek().ok();
+        let points = model_bytes
+            .as_deref()
+            .and_then(crate::model_placement::outline);
+        let choice = crate::model_placement::choose(
+            [model.rotation_x, model.rotation_y, model.rotation_z],
+            model.centre_mm,
+            model.bottom_mm,
+            points.as_deref(),
+            &pad_refs,
+            crate::model_placement::Frame::Altium,
+        );
+        if choice.turned_by != 0.0 || choice.recentred {
+            log::info!(
+                "{component_name}: 3D model moved onto its pads (turn {:.0} degrees, recentred: {}, miss {:.2} mm)",
+                choice.turned_by,
+                choice.recentred,
+                choice.miss_mm
+            );
+        }
+        let placement = choice.placement;
         component.bodies.push(PcbComponentBody {
             layer_name: "MECHANICAL1".to_string(),
             name: "__LCEDA_BODY__".to_string(),
@@ -677,14 +734,17 @@ pub fn build_pcblib_from_payload_with_model(
             body_projection: 0,
             model_id: model_id.clone(),
             model_embed: true,
-            model_2d_location: CoordPoint::new(0, 0),
+            model_2d_location: CoordPoint::new(
+                raw_from_mm(placement.offset[0]),
+                raw_from_mm(placement.offset[1]),
+            ),
             model_2d_rotation: 0.0,
-            model_3d_rot_x: 0.0,
-            model_3d_rot_y: 0.0,
+            model_3d_rot_x: placement.rotation[0],
+            model_3d_rot_y: placement.rotation[1],
             // Without this the embedded STEP lands 90 degrees off on every footprint whose
             // EasyEDA model is stored rotated (see `altium_model_rotation_z`).
-            model_3d_rot_z: altium_model_rotation_z(model.rotation_z),
-            model_3d_dz_raw: 0,
+            model_3d_rot_z: placement.rotation[2],
+            model_3d_dz_raw: raw_from_mm(placement.offset[2]),
             model_checksum: 0,
             model_name: model_name.clone(),
             model_type: 1,
@@ -702,11 +762,11 @@ pub fn build_pcblib_from_payload_with_model(
             name: model_name,
             is_embedded: true,
             model_source: "Undefined".to_string(),
-            rotation_x: 0.0,
-            rotation_y: 0.0,
+            rotation_x: placement.rotation[0],
+            rotation_y: placement.rotation[1],
             // Altium keeps the model table entry and the body's MODEL.3D.ROTZ in sync.
-            rotation_z: altium_model_rotation_z(model.rotation_z),
-            dz_raw: 0,
+            rotation_z: placement.rotation[2],
+            dz_raw: raw_from_mm(placement.offset[2]),
             checksum: 0,
             step_data,
         });
@@ -731,7 +791,9 @@ fn push_pad(
     let hole_type = map_pad_hole_type(&pad_raw.hole_shape);
     let hole_slot_length_raw = raw_from_mm(easy_units_to_mm(pad_raw.hole_slot));
     let hole_rotation = if hole_type == PAD_HOLE_SLOT {
-        slot_hole_rotation(rotation, width, height)
+        pad_raw
+            .slot_rotation
+            .unwrap_or_else(|| slot_hole_rotation(pad_raw.width, pad_raw.height))
     } else {
         rotation
     };
@@ -820,19 +882,34 @@ fn parse_footprint_3d_model(payload: &Value) -> Option<Model3dRaw> {
         rotation_x: 0.0,
         rotation_y: 0.0,
         rotation_z: 0.0,
+        centre_mm: [0.0; 2],
+        bottom_mm: 0.0,
     };
     let parts: Vec<&str> = transform
         .split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .collect();
-    // The transform is "<size x>,<size y>,<size z>,<rot z>,<rot y>,<rot x>,<offset x>,<offset y>,...";
-    // the Z rotation is the one EasyEDA applies when it draws the model on the footprint (it matches
-    // the footprint's `c_rotation`), so it has to become the 3D body's rotation.
+    // The transform is
+    // "<size x>,<size y>,<size z>,<rot z>,<rot y>,<rot x>,<offset x>,<offset y>,<z>", in mils
+    // except for the angles. The offsets are where EasyEDA puts the model's centre on the
+    // footprint, in the frame of the pro footprint this payload carries — the same frame the
+    // PcbLib pads are written in, which is the Y mirror of the standard footprint's
+    // (SVGNODE) frame, so the same record is `(x, -y)` on the KiCad side. `z` is the height
+    // of the model's underside (its pins for a through-hole part), which is the same record
+    // the Cadence export places models with.
     if parts.len() >= 6 {
         result.rotation_z = parts[3].parse().unwrap_or(0.0);
         result.rotation_y = parts[4].parse().unwrap_or(0.0);
         result.rotation_x = parts[5].parse().unwrap_or(0.0);
+    }
+    if parts.len() >= 9 {
+        let mil = 0.0254;
+        let x: f64 = parts[6].parse().unwrap_or(0.0);
+        let y: f64 = parts[7].parse().unwrap_or(0.0);
+        let z: f64 = parts[8].parse().unwrap_or(0.0);
+        result.centre_mm = [x * mil, y * mil];
+        result.bottom_mm = z * mil;
     }
     Some(result)
 }
@@ -1129,9 +1206,9 @@ fn push_alignment_circle_tracks(component: &mut PcbComponent, layer: u8, circle:
     }
 }
 
-fn slot_hole_rotation(pad_rotation: f64, pad_width: f64, pad_height: f64) -> f64 {
-    let long_axis_offset = if pad_height > pad_width { 90.0 } else { 0.0 };
-    normalize_angle(pad_rotation + long_axis_offset)
+fn slot_hole_rotation(pad_width: f64, pad_height: f64) -> f64 {
+    // Without a slot angle from the source, run the slot along the pad's long axis.
+    if pad_height > pad_width { 90.0 } else { 0.0 }
 }
 
 fn row_f64(row: &[Value], index: usize, default: f64) -> f64 {
@@ -1313,7 +1390,10 @@ fn append_path_arc_points(points: &mut Vec<RawPoint>, sweep_degrees: f64, end_x:
         return;
     }
 
-    let half_sweep = sweep_abs.to_radians() / 2.0;
+    // The half angle has to keep the sign of the sweep: the radius only needs its
+    // magnitude, but the centre is placed from the signed tangent, which is what tells a
+    // clockwise arc which side of its chord it turns on.
+    let half_sweep = sweep_degrees.to_radians() / 2.0;
     let sin_half = half_sweep.sin();
     let tan_half = half_sweep.tan();
     if sin_half.abs() <= 1e-9 || tan_half.abs() <= 1e-9 {
@@ -1322,16 +1402,19 @@ fn append_path_arc_points(points: &mut Vec<RawPoint>, sweep_degrees: f64, end_x:
     }
 
     let radius = chord / (2.0 * sin_half.abs());
-    let center_distance = chord / (2.0 * tan_half.abs());
+    // The signed tangent is what keeps a major arc (>180 degrees) on the right side
+    // of its chord. With its magnitude the centre lands mirrored across the chord and
+    // the arc swings away from the footprint instead of around the body (C124482,
+    // TO-92: a 247-degree outline arc came out as a leaf-shaped loop below the part).
+    let center_distance = chord / (2.0 * tan_half);
     let mid_x = (start.x + end_x) / 2.0;
     let mid_y = (start.y + end_y) / 2.0;
     let unit_x = dx / chord;
     let unit_y = dy / chord;
     let left_x = -unit_y;
     let left_y = unit_x;
-    let direction = if sweep_degrees >= 0.0 { 1.0 } else { -1.0 };
-    let center_x = mid_x + left_x * center_distance * direction;
-    let center_y = mid_y + left_y * center_distance * direction;
+    let center_x = mid_x + left_x * center_distance;
+    let center_y = mid_y + left_y * center_distance;
     let start_angle = (start.y - center_y).atan2(start.x - center_x);
     let segments = ((sweep_abs / PATH_ARC_SEGMENT_DEGREES).ceil() as usize).max(1);
 
@@ -1440,6 +1523,10 @@ struct PadRaw {
     hole_slot: f64,
     hole_shape: String,
     rotation: f64,
+    /// Slot angle in the pad's own frame (0 = along the pad's X axis), as the source
+    /// stores it. Altium rotates the slot with the pad, so this must not include the pad
+    /// rotation itself (C17701683: adding it turned the shell slots 90 degrees).
+    slot_rotation: Option<f64>,
     layer_code: i32,
     shape: String,
     polygon_points: Option<Vec<RawPoint>>,
@@ -1501,6 +1588,10 @@ struct Model3dRaw {
     rotation_x: f64,
     rotation_y: f64,
     rotation_z: f64,
+    /// Where EasyEDA puts the model's centre on the footprint (mm, its Y points up).
+    centre_mm: [f64; 2],
+    /// Height of the model's underside above the board (mm).
+    bottom_mm: f64,
 }
 #[derive(Debug, Clone, Copy)]
 struct Extents {
@@ -1550,8 +1641,95 @@ impl Bounds {
     }
 }
 
+/// A polygon's electrical pad also supplies Altium's on-screen designator.
+/// The former fixed 0.06 mm hotspot made that label effectively invisible.
+/// Fit a round pad inside the copper, leaving the exact outline and masks to
+/// their existing regions. Do not add silkscreen/copper text as a fake label.
+fn custom_pad_anchor(points: &[RawPoint], original: RawPoint) -> (RawPoint, f64) {
+    let Some(bounds) = Bounds::from_raw_points(points) else {
+        return (original, CUSTOM_PAD_HOTSPOT_UNITS);
+    };
+    let clearance = |point: RawPoint| -> f64 {
+        if !inside_polygon(point, points) {
+            return 0.0;
+        }
+        points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .take(points.len())
+            .map(|(&a, &b)| distance_to_segment(point, a, b))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut center = original;
+    let mut radius = clearance(original);
+    // Include the original anchor and a grid across the entire outline so a
+    // narrow terminal neck does not constrain the label in a wider pad body.
+    for iy in 0..=16 {
+        for ix in 0..=16 {
+            let point = RawPoint {
+                x: bounds.min_x + (bounds.max_x - bounds.min_x) * ix as f64 / 16.0,
+                y: bounds.min_y + (bounds.max_y - bounds.min_y) * iy as f64 / 16.0,
+            };
+            let candidate = clearance(point);
+            if candidate > radius {
+                center = point;
+                radius = candidate;
+            }
+        }
+    }
+    if radius.is_finite() && radius > 0.001 {
+        // Leave clearance for integer coordinate rounding in the PcbLib writer.
+        (center, radius * 2.0 * 0.98)
+    } else {
+        (original, CUSTOM_PAD_HOTSPOT_UNITS)
+    }
+}
+
+fn inside_polygon(point: RawPoint, points: &[RawPoint]) -> bool {
+    let mut inside = false;
+    for (&a, &b) in points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .take(points.len())
+    {
+        if (a.y > point.y) != (b.y > point.y)
+            && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn distance_to_segment(point: RawPoint, a: RawPoint, b: RawPoint) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let length_squared = dx * dx + dy * dy;
+    let t = if length_squared > 0.0 {
+        (((point.x - a.x) * dx + (point.y - a.y) * dy) / length_squared).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (point.x - a.x - t * dx).hypot(point.y - a.y - t * dy)
+}
+
 fn pad_outline_region(pad: &PadRaw) -> Option<Vec<CoordPoint>> {
-    if map_pad_shape(&pad.shape, pad.width, pad.height) == PAD_SHAPE_ROUNDED_RECTANGLE {
+    let shape = map_pad_shape(&pad.shape, pad.width, pad.height);
+    // A round pad's outline is a circle. Falling through to the rectangular outline
+    // drew its bounding square on Mechanical 9, which shows up as a square behind the
+    // round pad (C17701683, DC jack: pad 1).
+    if shape == PAD_SHAPE_ROUND {
+        let radius = pad.width.min(pad.height) / 2.0;
+        if radius <= 0.0 {
+            return None;
+        }
+        let mut outline = circle_region(pad.x, pad.y, radius);
+        if let Some(first) = outline.first().copied() {
+            outline.push(first);
+        }
+        return Some(outline);
+    }
+    if shape == PAD_SHAPE_ROUNDED_RECTANGLE {
         return rounded_rect_pad_outline(
             pad.x,
             pad.y,
@@ -1774,6 +1952,52 @@ fn pad_shape_region_params(v7_layer: &str) -> Vec<(String, String)> {
     ]
 }
 
+/// Native PcbLib custom-pad regions reference the 1-based pad record ordinal,
+/// not the designator or the index among all primitives. The editable contour
+/// accompanies the binary region outline; coordinates are absolute mils.
+fn custom_pad_region_params(
+    v7_layer: &str,
+    pad_index: usize,
+    outline: &[CoordPoint],
+) -> Vec<(String, String)> {
+    let mut params = pad_shape_region_params(v7_layer);
+    params
+        .iter_mut()
+        .find(|(key, _)| key == "ISSHAPEBASED")
+        .unwrap()
+        .1 = "TRUE".to_string();
+    params.push(("KIND".to_string(), "0".to_string()));
+    params.push(("PADINDEX".to_string(), pad_index.to_string()));
+    // Altium closes the editable contour implicitly. Keep the original binary
+    // outline unchanged, including any closing point supplied by the source.
+    let vertices = if outline.len() > 1 && outline.first() == outline.last() {
+        &outline[..outline.len() - 1]
+    } else {
+        outline
+    };
+    params.push((
+        "MAINCONTOURVERTEXCOUNT".to_string(),
+        vertices.len().to_string(),
+    ));
+    for (index, point) in vertices.iter().enumerate() {
+        // Curves have already been tessellated by the source path parser.
+        // Four decimal places preserve the writer's 1/10000 mil resolution.
+        for (key, value) in [
+            ("KIND", "0".to_string()),
+            ("VX", format!("{:.4}mil", f64::from(point.x) / RAW_PER_MIL)),
+            ("VY", format!("{:.4}mil", f64::from(point.y) / RAW_PER_MIL)),
+            ("CX", "0mil".to_string()),
+            ("CY", "0mil".to_string()),
+            ("SA", "0.00000000000000E+0000".to_string()),
+            ("EA", "0.00000000000000E+0000".to_string()),
+            ("R", "0mil".to_string()),
+        ] {
+            params.push((format!("{key}{index}"), value));
+        }
+    }
+    params
+}
+
 fn mask_region_layers(layer_code: i32, hole_mm: f64) -> Vec<(u8, &'static str)> {
     if layer_code == 2 {
         vec![(LAYER_BOTTOM_SOLDER, "BOTTOMSOLDER")]
@@ -1790,8 +2014,8 @@ fn mask_region_layers(layer_code: i32, hole_mm: f64) -> Vec<(u8, &'static str)> 
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CORNER_RADIUS_PERCENTAGE, ROUNDED_RECT_CORNER_SEGMENTS, RawPoint,
-        build_pcblib_from_payload, mask_region_layers, normalize_footprint_description,
+        CIRCLE_SEGMENTS, DEFAULT_CORNER_RADIUS_PERCENTAGE, ROUNDED_RECT_CORNER_SEGMENTS, RawPoint,
+        build_pcblib_from_clean_payload, mask_region_layers, normalize_footprint_description,
         parse_path_raw_points, rectangular_pad_outline,
     };
     use crate::altium::pcblib::{
@@ -1807,11 +2031,10 @@ mod tests {
 ["TRACK","t1",0,"",3,6,0,0,10,0]
 ["CIRCLE","c1",0,"",3,2,5,5,2]
 ["FILL","f1",0,"",49,0.2,0,[[0,0,"L",10,0,10,10,0,10,0,0]],0]"#, "model_3d": {"title":"BODY-H1.2", "uri":"modeluuid", "transform":"0,0,0,1,2,3"}}});
-        let library = build_pcblib_from_payload(
+        let library = build_pcblib_from_clean_payload(
             &payload,
             "TEST",
             Some(b"ISO-10303-21;END-ISO-10303-21;"),
-            &crate::step_model::ModelCleanup::new(false),
         )
         .unwrap();
         let component = &library.components[0];
@@ -1834,11 +2057,10 @@ mod tests {
         let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
 ["PAD","e1",0,"",1,"1",0,0,0,null,["RECT",20,30,0],[],0,0,0,1]"#,
             "model_3d": {"title":"BODY-H1.2", "uri":"modeluuid", "transform":"236.22,192.913,0,90,0,0,0,0,0"}}});
-        let library = build_pcblib_from_payload(
+        let library = build_pcblib_from_clean_payload(
             &payload,
             "SOP-8",
             Some(b"ISO-10303-21;END-ISO-10303-21;"),
-            &crate::step_model::ModelCleanup::new(false),
         )
         .unwrap();
         let body = &library.components[0].bodies[0];
@@ -1850,15 +2072,44 @@ mod tests {
     }
 
     #[test]
+    fn keeps_easyedas_centre_sign_in_the_pcblib_frame() {
+        // C428472-like record: 20 mil in the transform is +0.508mm in the PcbLib frame —
+        // the frame the pads are written in — not -0.508. The old negation put every model
+        // with an offset beside its pads.
+        let step = "ISO-10303-21;\nDATA;\n#1 = CARTESIAN_POINT ( 'NONE',  ( 0.0, 0.0, 0.0 ) ) ;\nENDSEC;\nEND-ISO-10303-21;\n";
+        let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
+["PAD","e1",0,"",1,"1",0,0,0,null,["RECT",20,30,0],[],0,0,0,1]"#,
+            "model_3d": {"title":"BODY-H1.2", "uri":"modeluuid", "transform":"100,100,0,0,0,0,10,20,-100"}}});
+        let library =
+            build_pcblib_from_clean_payload(&payload, "TEST", Some(step.as_bytes())).unwrap();
+        let body = &library.components[0].bodies[0];
+        assert_eq!(
+            body.model_2d_location.x,
+            crate::altium::footprint::raw_from_mm(0.254)
+        );
+        assert_eq!(
+            body.model_2d_location.y,
+            crate::altium::footprint::raw_from_mm(0.508)
+        );
+        assert_eq!(
+            body.model_3d_dz_raw,
+            crate::altium::footprint::raw_from_mm(-2.54)
+        );
+        assert_eq!(
+            library.models[0].dz_raw,
+            crate::altium::footprint::raw_from_mm(-2.54)
+        );
+    }
+
+    #[test]
     fn keeps_unrotated_models_unrotated() {
         let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
 ["PAD","e1",0,"",1,"1",0,0,0,null,["RECT",20,30,0],[],0,0,0,1]"#,
             "model_3d": {"title":"BODY-H1.2", "uri":"modeluuid", "transform":"192.913,236.22,0,0,0,0,0,0,0"}}});
-        let library = build_pcblib_from_payload(
+        let library = build_pcblib_from_clean_payload(
             &payload,
             "SOIC-8",
             Some(b"ISO-10303-21;END-ISO-10303-21;"),
-            &crate::step_model::ModelCleanup::new(false),
         )
         .unwrap();
         let body = &library.components[0].bodies[0];
@@ -1875,11 +2126,10 @@ mod tests {
             "../../tests/fixtures/lceda_footprint_c668205.json"
         ))
         .unwrap();
-        let library = build_pcblib_from_payload(
+        let library = build_pcblib_from_clean_payload(
             &payload,
             "SOP-8",
             Some(b"ISO-10303-21;END-ISO-10303-21;"),
-            &crate::step_model::ModelCleanup::new(false),
         )
         .unwrap();
         let body = &library.components[0].bodies[0];
@@ -1894,13 +2144,8 @@ mod tests {
             "../../tests/fixtures/lceda_footprint_c29073231.json"
         ))
         .unwrap();
-        let library = build_pcblib_from_payload(
-            &payload,
-            "QFN-19_L5.0-W3.0_CD4583GQVE",
-            None,
-            &crate::step_model::ModelCleanup::new(false),
-        )
-        .unwrap();
+        let library =
+            build_pcblib_from_clean_payload(&payload, "QFN-19_L5.0-W3.0_CD4583GQVE", None).unwrap();
         let component = &library.components[0];
 
         // C29073231 has five irregular (polygon) pads: 1, 6, 7, 9 and 15.
@@ -1915,7 +2160,10 @@ mod tests {
             .filter(|region| region.layer == LAYER_TOP_SOLDER)
             .collect();
         assert_eq!(copper_regions.len(), 5);
-        assert_eq!(mask_regions.len(), 5);
+        assert!(
+            mask_regions.is_empty(),
+            "explicit mask shapes would override expansion"
+        );
 
         let region_primitive_start =
             component.pads.len() + component.tracks.len() + component.arcs.len();
@@ -1936,17 +2184,23 @@ mod tests {
             );
             assert!(info.params.contains(&(
                 "SOLDERMASKEXPANSION_MANUAL".to_string(),
-                "1.968mil".to_string()
+                "1.9685mil".to_string()
             )));
             assert!(
                 info.params
                     .contains(&("PASTEMASKEXPANSIONMODE".to_string(), "None".to_string()))
             );
-            // Every irregular pad keeps an explicit opening region as a fallback.
-            assert!(
-                mask_regions
-                    .iter()
-                    .any(|mask| mask.outline == region.outline)
+            let pad_index: usize = region
+                .additional_params
+                .iter()
+                .find(|(key, _)| key == "PADINDEX")
+                .unwrap()
+                .1
+                .parse()
+                .unwrap();
+            assert_eq!(
+                component.pads[pad_index - 1].solder_mask_expansion_raw,
+                19_685
             );
         }
     }
@@ -1975,22 +2229,17 @@ mod tests {
         let payload = json!({"result": {"display_title": "QFN-60_L7.0-W7.0-P0.40-TL-EP3.4", "dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
 ["PAD","e1",0,"",1,"1",0,0,0,null,["RECT",20,30,0],[],0,0,0,1]
 ["POLY","body",0,"",48,2,[-120,120,"L",120,120,120,-120,-120,-120,-120,120],0]"#}});
-        let library = build_pcblib_from_payload(
-            &payload,
-            "RP2350A_C42411118",
-            None,
-            &crate::step_model::ModelCleanup::new(false),
-        )
-        .unwrap();
+        let library = build_pcblib_from_clean_payload(&payload, "RP2350A_C42411118", None).unwrap();
         let component = &library.components[0];
         assert_eq!(library.models.len(), 0);
         assert_eq!(component.bodies.len(), 0);
     }
 
     #[test]
-    fn embeds_the_step_model_resting_on_the_board_plane() {
+    fn keeps_the_authored_model_and_carries_its_placement_on_the_body() {
         // A model centred on Z, like C2904739 (SOP-16) and C9864 (ESOP-8), whose geometry sinks
-        // about 0.8 mm into the board when it is embedded untouched.
+        // about 0.8 mm into the board. The geometry stays as authored and the body's model offset
+        // lifts it, the way the Cadence export places models.
         let mut step = String::from(
             "ISO-10303-21;\nDATA;\n#900 = CARTESIAN_POINT ( 'NONE',  ( 0.0, 0.0, 1.2 ) ) ;\n",
         );
@@ -2004,36 +2253,168 @@ mod tests {
 ["PAD","e1",0,"",1,"1",0,0,0,null,["RECT",20,30,0],[],0,0,0,1]"#,
             "model_3d": {"title":"BODY-H1.2", "uri":"modeluuid", "transform":"192.913,236.22,0,0,0,0,0,0,0"}}});
 
-        let library = build_pcblib_from_payload(
-            &payload,
-            "ESOP-8",
-            Some(step.as_bytes()),
-            &crate::step_model::ModelCleanup::new(false),
-        )
-        .unwrap();
+        let library =
+            build_pcblib_from_clean_payload(&payload, "ESOP-8", Some(step.as_bytes())).unwrap();
         let embedded = library.models[0].step_data.read().unwrap().into_owned();
         let embedded = String::from_utf8(embedded).unwrap();
 
-        assert!(!embedded.contains("-0.83"));
-        assert!(embedded.contains("0.000000000"));
-        assert!(embedded.contains("2.030000000"));
+        assert!(
+            embedded.contains("-0.83"),
+            "the model keeps its own geometry"
+        );
+        let body = &library.components[0].bodies[0];
+        assert_eq!(
+            body.model_3d_dz_raw,
+            crate::altium::footprint::raw_from_mm(0.83)
+        );
+        assert_eq!(body.model_2d_location.x, 0);
+        assert_eq!(body.model_2d_location.y, 0);
+        assert_eq!(library.models[0].dz_raw, body.model_3d_dz_raw);
     }
 
     #[test]
     fn embeds_resolved_step_without_payload_model_metadata() {
         let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
 ["PAD","e1",0,"",1,"1",0,0,0,null,["RECT",20,30,0],[],0,0,0,1]"#}});
-        let library = build_pcblib_from_payload(
+        let library = build_pcblib_from_clean_payload(
             &payload,
             "MODEL_FALLBACK",
             Some(b"ISO-10303-21;END-ISO-10303-21;"),
-            &crate::step_model::ModelCleanup::new(false),
         )
         .unwrap();
 
         assert_eq!(library.models.len(), 1);
         assert_eq!(library.components[0].bodies.len(), 1);
         assert_eq!(library.models[0].name, "MODEL_FALLBACK.step");
+    }
+
+    #[test]
+    fn round_pad_outline_region_follows_the_pad_not_its_bounding_box() {
+        // C17701683 (DC jack): pad 1 is a 8.6614mm round pad. Its Mechanical 9 outline
+        // used to be the bounding square, which Altium drew as a square behind the pad.
+        let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
+["PAD","e1",0,"",12,"1",127.955,-0.005,90,["ROUND",55.118,55.118],["ELLIPSE",86.614,86.614],[],0,0,0,1,0,null,null,null,null,0]"#}});
+        let library = build_pcblib_from_clean_payload(&payload, "DC-IN-TH", None).unwrap();
+        let component = &library.components[0];
+        let outline = component
+            .regions
+            .iter()
+            .find(|region| region.layer == LAYER_MECHANICAL_9)
+            .expect("pad outline region")
+            .outline
+            .clone();
+
+        assert_eq!(outline.len(), CIRCLE_SEGMENTS + 1);
+        assert_eq!(outline.first(), outline.last());
+        let radius = 433_070.0;
+        for point in &outline {
+            let distance = (f64::from(point.x) - 1_279_550.0).hypot(f64::from(point.y) + 50.0);
+            assert!(
+                (distance - radius).abs() < 1.0,
+                "round pad outline vertex {point:?} is {distance} from the pad centre"
+            );
+        }
+    }
+
+    #[test]
+    fn major_path_arc_keeps_its_centre_on_the_footprint_side() {
+        // C124482 (TO-92): the silkscreen dome is a 247.66 degree arc from (78.915,
+        // -52.993) to (-78.919, -52.985). The centre has to stay at the footprint
+        // origin, so the arc rounds over the top of the part instead of looping away
+        // from it (the bug drew a 9.5mm radius circle centred 105.9mil below).
+        let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
+["POLY","e7",0,"",3,10,[78.915,-52.993,"ARC",247.65749,-78.919,-52.985],0]"#}});
+        let library = build_pcblib_from_clean_payload(&payload, "TO-92-3", None).unwrap();
+        let tracks = &library.components[0].tracks;
+
+        assert!(
+            tracks.len() > 8,
+            "the path arc is tessellated into segments"
+        );
+        let mut apex = f64::MIN;
+        for track in tracks {
+            for point in [track.start, track.end] {
+                let x = f64::from(point.x) / 10_000.0;
+                let y = f64::from(point.y) / 10_000.0;
+                assert!(
+                    x.hypot(y) <= 95.5,
+                    "arc point ({x}, {y}) left the 9.5mm circle around the footprint"
+                );
+                apex = apex.max(y);
+            }
+        }
+        assert!(
+            apex > 90.0,
+            "the dome has to rise to the top of the circle, not hang below the pads (apex {apex})"
+        );
+    }
+
+    #[test]
+    fn a_clockwise_path_arc_turns_the_other_way() {
+        // C2685547's silkscreen circle is drawn as two clockwise arcs (152 degrees each).
+        // Taking the half angle from the absolute sweep put the centre on the wrong side of
+        // the chord, so the body came out as a loop with a chord across it.
+        let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
+["POLY","e8",0,"",3,10,[-45,-174.998,"ARC",-152.01472,-43.842,175.29],0]"#}});
+        let library = build_pcblib_from_clean_payload(&payload, "BUZ", None).unwrap();
+        let tracks = &library.components[0].tracks;
+
+        assert!(tracks.len() > 8);
+        // The source circle is centred on the footprint origin with a radius of 175 units;
+        // the endpoints and the sweep imply 180.5, which is the same 0.05 mm.
+        for track in tracks {
+            for point in [track.start, track.end] {
+                let x = f64::from(point.x) / 10_000.0;
+                let y = f64::from(point.y) / 10_000.0;
+                let radius = x.hypot(y);
+                assert!(
+                    (radius - 180.5).abs() < 1.0,
+                    "arc point ({x}, {y}) is {radius} from the centre"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_counter_clockwise_path_arc_keeps_its_own_side() {
+        // The same quarter circle as `minor_path_arc_bulges_away_from_its_centre`, swept the
+        // other way: it has to bulge on the other side of the chord.
+        let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
+["POLY","e1",0,"",3,10,[0,0,"ARC",-90,10,10],0]"#}});
+        let library = build_pcblib_from_clean_payload(&payload, "ARC", None).unwrap();
+        let tracks = &library.components[0].tracks;
+
+        assert!(tracks.len() > 4);
+        // The centre is (10, 0) for this sweep, so every point sits 10 units from it.
+        for track in tracks {
+            for point in [track.start, track.end] {
+                let distance =
+                    (f64::from(point.x) / 10_000.0 - 10.0).hypot(f64::from(point.y) / 10_000.0);
+                assert!(
+                    (distance - 10.0).abs() < 0.5,
+                    "quarter arc point {point:?} is {distance} from the centre"
+                );
+            }
+        }
+    }
+    #[test]
+    fn minor_path_arc_bulges_away_from_its_centre() {
+        let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
+["POLY","e1",0,"",3,10,[0,0,"ARC",90,10,10],0]"#}});
+        let library = build_pcblib_from_clean_payload(&payload, "ARC", None).unwrap();
+        let tracks = &library.components[0].tracks;
+
+        assert!(tracks.len() > 4);
+        for track in tracks {
+            for point in [track.start, track.end] {
+                let distance =
+                    (f64::from(point.x) / 10_000.0).hypot(f64::from(point.y) / 10_000.0 - 10.0);
+                assert!(
+                    (distance - 10.0).abs() < 0.5,
+                    "quarter arc point {point:?} is {distance} from the centre"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2044,20 +2425,16 @@ mod tests {
     }
 
     #[test]
-    fn exports_poly_pad_as_hotspot_with_shape_regions() {
+    fn exports_poly_pad_with_native_copper_and_generated_mask() {
         let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
 ["PAD","e1",0,"",1,"20",-39.37,61.39,0,null,["POLY",[-45.315,76.467,"L",-45.315,51.985,-37.945,44.948,-33.474,44.863,-33.419,76.471,-45.315,76.467]],[],0.003,-0.003,90,1,0,1.9689999999999999,1.9689999999999999,0,0,0]"#}});
-        let library = build_pcblib_from_payload(
-            &payload,
-            "UFQFPN-20_L3.0-W3.0-P0.50-TL",
-            None,
-            &crate::step_model::ModelCleanup::new(false),
-        )
-        .unwrap();
+        let library =
+            build_pcblib_from_clean_payload(&payload, "UFQFPN-20_L3.0-W3.0-P0.50-TL", None)
+                .unwrap();
         let component = &library.components[0];
         assert_eq!(component.pads.len(), 1);
         assert_eq!(component.pads[0].shape_top, PAD_SHAPE_ROUND);
-        assert_eq!(component.regions.len(), 3);
+        assert_eq!(component.regions.len(), 2);
         assert!(
             component
                 .regions
@@ -2082,13 +2459,7 @@ mod tests {
         let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
 ["PAD","e8",0,"",1,"1",-28,0.2,0,null,["POLY",[-40.005,9.698,"L",-16.005,9.698,-16.005,-9.302,-40.005,-9.302,-40.005,9.698]],[],-0.005,-0.003,0,1,0,null,null,null,null,0]
 ["PAD","e9",0,"",1,"2",28,-0.2,0,null,["POLY",[15.995,9.304,"L",39.995,9.304,39.995,-9.696,15.995,-9.696,15.995,9.304]],[],-0.005,0.004,0,1,0,null,null,null,null,0]"#}});
-        let library = build_pcblib_from_payload(
-            &payload,
-            "SOD-323",
-            None,
-            &crate::step_model::ModelCleanup::new(false),
-        )
-        .unwrap();
+        let library = build_pcblib_from_clean_payload(&payload, "SOD-323", None).unwrap();
         let component = &library.components[0];
 
         assert_eq!(component.pads.len(), 2);
@@ -2141,13 +2512,9 @@ mod tests {
     fn maps_easyeda_slot_pad_to_altium_slot_drill() {
         let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
 ["PAD","e56",0,"",12,"13",-170.275,71.855,0,["SLOT",59.055,23.622],["OVAL",43.307,78.74],[],0.002,-0.003,90,1,0,1.9689999999999999,1.9689999999999999,0,0,0]"#}});
-        let library = build_pcblib_from_payload(
-            &payload,
-            "USB-C-SMD_TYPE-C-16PIN-2MD-073",
-            None,
-            &crate::step_model::ModelCleanup::new(false),
-        )
-        .unwrap();
+        let library =
+            build_pcblib_from_clean_payload(&payload, "USB-C-SMD_TYPE-C-16PIN-2MD-073", None)
+                .unwrap();
         let pad = &library.components[0].pads[0];
 
         assert_eq!(pad.hole_type, PAD_HOLE_SLOT);
@@ -2157,17 +2524,43 @@ mod tests {
     }
 
     #[test]
+    fn slot_angle_stays_in_the_pad_frame_when_the_pad_is_rotated() {
+        // C17701683 (DC jack), pads 2 and 3. Altium rotates a slot together with its
+        // pad, so the source angle (90, along the pad's long axis) has to be written
+        // as-is. Adding the pad rotation turned the shell slots across their pads and
+        // made them poke out of the copper.
+        let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
+["PAD","e22",0,"",12,"2",-108.265,-0.005,180,["SLOT",118.11,31.496],["OVAL",55.118,149.606],[],-0.002,0.004,90,1,0,null,null,null,null,0]
+["PAD","e23",0,"",12,"3",-127.955,187.005,270,["SLOT",78.74,31.496],["OVAL",55.118,110.236],[],0.002,0.003,90,1,0,null,null,null,null,0]"#}});
+        let library = build_pcblib_from_clean_payload(&payload, "DC-IN-TH", None).unwrap();
+        let pads = &library.components[0].pads;
+
+        assert_eq!(pads.len(), 2);
+        assert_eq!(pads[0].rotation, 180.0);
+        assert_eq!(pads[0].hole_rotation, 90.0);
+        assert_eq!(pads[1].rotation, 270.0);
+        assert_eq!(pads[1].hole_rotation, 90.0);
+    }
+
+    #[test]
+    fn slot_without_a_source_angle_runs_along_the_pad() {
+        let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
+["PAD","e1",0,"",12,"1",0,0,90,["SLOT",78.74,31.496],["OVAL",55.118,110.236],[],0,0,null,1,0,null,null,null,null,0]"#}});
+        let library = build_pcblib_from_clean_payload(&payload, "SLOT", None).unwrap();
+        let pad = &library.components[0].pads[0];
+
+        assert_eq!(pad.hole_type, PAD_HOLE_SLOT);
+        assert_eq!(pad.hole_rotation, 90.0);
+    }
+
+    #[test]
     fn maps_marked_multilayer_fill_circle_to_unplated_alignment_hole() {
         let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
 ["POLY","e2",0,"",13,9.843,["CIRCLE",-113.775,51.375,4.92],0]
 ["FILL","e54",0,"",12,0.2,0,["CIRCLE",-113.775,51.375,13.78],0]"#}});
-        let library = build_pcblib_from_payload(
-            &payload,
-            "USB-C-SMD_TYPE-C-16PIN-2MD-073",
-            None,
-            &crate::step_model::ModelCleanup::new(false),
-        )
-        .unwrap();
+        let library =
+            build_pcblib_from_clean_payload(&payload, "USB-C-SMD_TYPE-C-16PIN-2MD-073", None)
+                .unwrap();
         let component = &library.components[0];
         let pad = &component.pads[0];
 
@@ -2192,13 +2585,9 @@ mod tests {
     fn maps_unmarked_nested_multilayer_fill_circle_to_multilayer_region() {
         let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
 ["FILL","e55",0,"",12,0.2,0,[["CIRCLE",113.785,51.375,13.78]],0]"#}});
-        let library = build_pcblib_from_payload(
-            &payload,
-            "USB-C-SMD_TYPE-C-16PIN-2MD-073",
-            None,
-            &crate::step_model::ModelCleanup::new(false),
-        )
-        .unwrap();
+        let library =
+            build_pcblib_from_clean_payload(&payload, "USB-C-SMD_TYPE-C-16PIN-2MD-073", None)
+                .unwrap();
         let component = &library.components[0];
 
         assert_eq!(component.pads.len(), 0);
@@ -2215,13 +2604,9 @@ mod tests {
     fn maps_document_circle_to_mechanical_arc() {
         let payload = json!({"result": {"dataStr": r#"["DOCTYPE","FOOTPRINT","1.8"]
 ["POLY","e2",0,"",13,9.843,["CIRCLE",-113.775,51.375,4.92],0]"#}});
-        let library = build_pcblib_from_payload(
-            &payload,
-            "USB-C-SMD_TYPE-C-16PIN-2MD-073",
-            None,
-            &crate::step_model::ModelCleanup::new(false),
-        )
-        .unwrap();
+        let library =
+            build_pcblib_from_clean_payload(&payload, "USB-C-SMD_TYPE-C-16PIN-2MD-073", None)
+                .unwrap();
         let component = &library.components[0];
         let arc = &component.arcs[0];
 
@@ -2238,13 +2623,9 @@ mod tests {
 ["POLY","e3",0,"",13,9.843,["CIRCLE",113.785,51.375,4.92],0]
 ["FILL","e54",0,"",12,0.2,0,["CIRCLE",-113.775,51.375,13.78],0]
 ["FILL","e55",0,"",12,0.2,0,["CIRCLE",113.785,51.375,13.78],0]"#}});
-        let library = build_pcblib_from_payload(
-            &payload,
-            "USB-C-SMD_TYPE-C-16PIN-2MD-073",
-            None,
-            &crate::step_model::ModelCleanup::new(false),
-        )
-        .unwrap();
+        let library =
+            build_pcblib_from_clean_payload(&payload, "USB-C-SMD_TYPE-C-16PIN-2MD-073", None)
+                .unwrap();
         let component = &library.components[0];
         let alignment_pads: Vec<_> = component
             .pads
@@ -2358,5 +2739,300 @@ mod tests {
                 .take(points.len().saturating_sub(2))
                 .any(|point| point.x > 2.486 && point.x < 285.274 && point.y > 177.846)
         );
+    }
+}
+
+#[cfg(test)]
+mod custom_pad_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sot89_like_payload() -> Value {
+        // A narrow lead joins a wide irregular body, with the upstream pad
+        // anchor in the lead. The label must remain a real pad designator.
+        let polygon = json!([
+            -40, -8, "L", -10, -8, 0, -25, 50, -25, 65, -10, 65, 10, 50, 25, 0, 25, -10, 8, -40, 8,
+            -40, -8
+        ]);
+        let rows = [
+            json!([
+                "PAD",
+                "p1",
+                0,
+                "",
+                1,
+                "1",
+                -30,
+                40,
+                0,
+                null,
+                ["RECT", 24, 10],
+                []
+            ]),
+            json!([
+                "PAD",
+                "p2",
+                0,
+                "",
+                1,
+                "2",
+                -30,
+                0,
+                0,
+                null,
+                ["POLY", polygon],
+                []
+            ]),
+            json!([
+                "PAD",
+                "p3",
+                0,
+                "",
+                1,
+                "3",
+                -30,
+                -40,
+                0,
+                null,
+                ["RECT", 24, 10],
+                []
+            ]),
+        ];
+        json!({"result":{"dataStr":rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")}})
+    }
+
+    // Decode the exported binary independently of the in-memory region model.
+    // This checks the actual ownership and editable geometry Altium receives.
+    fn assert_native_custom_regions(
+        data: &[u8],
+        expected_owners: &[(&str, u8)],
+        expected_solder_expansion: i32,
+    ) {
+        let u32_at = |offset| u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+        let end_block = |offset| offset + 4 + (u32_at(offset) & 0x00ff_ffff) as usize;
+        let mut offset = end_block(0);
+        let mut pads = Vec::new();
+        let mut pad_masks = Vec::new();
+        let mut owners = Vec::new();
+        while offset < data.len() {
+            let kind = data[offset];
+            offset += 1;
+            if kind == 2 {
+                let length = usize::from(data[offset + 4]);
+                pads.push(std::str::from_utf8(&data[offset + 5..offset + 5 + length]).unwrap());
+                let mut geometry = offset;
+                for _ in 0..4 {
+                    geometry = end_block(geometry);
+                }
+                let payload = geometry + 4;
+                pad_masks.push((
+                    i32::from_le_bytes(data[payload + 90..payload + 94].try_into().unwrap()),
+                    data[payload + 102],
+                ));
+            } else if kind == 11 {
+                let payload = offset + 4;
+                let layer = data[payload];
+                assert!(
+                    ![LAYER_TOP_SOLDER, LAYER_BOTTOM_SOLDER].contains(&layer),
+                    "an explicit solder contour would override the pad's manual expansion"
+                );
+                let params_start = payload + 22;
+                let params_end = params_start + u32_at(payload + 18) as usize;
+                let text = std::str::from_utf8(&data[params_start..params_end]).unwrap();
+                let params: std::collections::HashMap<_, _> = text
+                    .trim_end_matches('\0')
+                    .split('|')
+                    .filter_map(|pair| pair.split_once('='))
+                    .collect();
+                if let Some(index) = params.get("PADINDEX") {
+                    let index: usize = index.parse().unwrap();
+                    assert!(index > 0 && index <= pads.len());
+                    owners.push((pads[index - 1], layer));
+                    assert_eq!(
+                        pad_masks[index - 1],
+                        (expected_solder_expansion, 2),
+                        "native custom pads must store manual solder-mask expansion"
+                    );
+                    assert_eq!(params["ISSHAPEBASED"], "TRUE");
+                    assert!(
+                        !params.contains_key("NET"),
+                        "a footprint must inherit its board net"
+                    );
+                    let count: usize = params["MAINCONTOURVERTEXCOUNT"].parse().unwrap();
+                    let binary_count = u32_at(params_end) as usize;
+                    assert!(count >= 3 && (binary_count == count || binary_count == count + 1));
+                    for vertex in 0..count {
+                        assert_eq!(params[format!("KIND{vertex}").as_str()], "0");
+                        for (axis, delta) in [("X", 0), ("Y", 8)] {
+                            let pos = params_end + 4 + vertex * 16 + delta;
+                            let binary = f64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+                            let token = params[format!("V{axis}{vertex}").as_str()];
+                            let mils: f64 = token.strip_suffix("mil").unwrap().parse().unwrap();
+                            assert!((mils * 10_000.0 - binary).abs() < 0.001);
+                        }
+                    }
+                } else {
+                    assert!(!params.contains_key("MAINCONTOURVERTEXCOUNT"));
+                }
+            }
+            for _ in 0..if kind == 2 { 6 } else { 1 } {
+                offset = end_block(offset);
+            }
+        }
+        assert_eq!(owners, expected_owners);
+    }
+
+    #[test]
+    fn irregular_pad_has_readable_real_designator_and_unchanged_copper() {
+        let library =
+            build_pcblib_from_clean_payload(&sot89_like_payload(), "SOT89-label-regression", None)
+                .unwrap();
+        let component = &library.components[0];
+        assert_eq!(
+            component
+                .pads
+                .iter()
+                .map(|p| p.designator.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2", "3"]
+        );
+        let pad = &component.pads[1];
+        assert_eq!(pad.shape_top, PAD_SHAPE_ROUND);
+        assert!(pad.size_top.x > raw_from_easy_units(30.0));
+        assert!(
+            pad.location.x > 0,
+            "move out of the narrow lead into the wide copper body"
+        );
+        let copper = component
+            .regions
+            .iter()
+            .find(|r| r.layer == LAYER_TOP)
+            .unwrap();
+        assert_eq!(copper.outline[0], coord_from_easy_units(-40.0, -8.0));
+        assert_eq!(copper.outline.len(), 11);
+        assert!(
+            component
+                .regions
+                .iter()
+                .all(|r| r.layer != LAYER_TOP_SOLDER)
+        );
+        assert_eq!(pad.solder_mask_expansion_raw, 19_690);
+        assert_eq!(
+            pad.solder_mask_expansion_raw,
+            component.pads[0].solder_mask_expansion_raw
+        );
+        assert_eq!(component.extended_primitive_information.len(), 1);
+        assert!(
+            component.extended_primitive_information[0]
+                .params
+                .contains(&(
+                    "SOLDERMASKEXPANSION_MANUAL".to_string(),
+                    "1.9690mil".to_string()
+                ))
+        );
+        assert_eq!(
+            component.pads[0].size_top,
+            coord_from_easy_units(24.0, 10.0)
+        );
+        // Confirm the number is present in the actual serialized pad records.
+        let records = crate::altium::merge::pcblib_records_from_library(&library).unwrap();
+        let data = &records.components[0].data;
+        assert_native_custom_regions(data, &[("2", LAYER_TOP)], 19_690);
+        let skip_block = |offset: usize| {
+            offset
+                + 4
+                + (u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) & 0x00ff_ffff)
+                    as usize
+        };
+        let mut offset = skip_block(0); // component name
+        for expected in [b'1', b'2', b'3'] {
+            assert_eq!(data[offset], 2); // Altium pad primitive
+            offset += 1;
+            assert_eq!(data[offset + 4], 1); // Pascal string length
+            assert_eq!(data[offset + 5], expected);
+            for _ in 0..6 {
+                offset = skip_block(offset);
+            }
+        }
+    }
+
+    #[test]
+    fn custom_pad_ownership_uses_record_order_on_the_bottom_layer() {
+        let payload = sot89_like_payload();
+        let rows: Vec<Value> = payload["result"]["dataStr"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        // The third pad record has an alphanumeric designator. Neither the
+        // designator nor its copper-region ordinal can stand in for PADINDEX.
+        let mut rows = [rows[2].clone(), rows[0].clone(), rows[1].clone()];
+        rows[2][4] = json!(2);
+        rows[2][5] = json!("TAB");
+        rows[2].as_array_mut().unwrap().resize(19, Value::Null);
+        rows[2][17] = json!(3.25);
+        let payload = json!({"result":{"dataStr":rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")}});
+        let library = build_pcblib_from_clean_payload(&payload, "BOTTOM-TAB", None).unwrap();
+        assert!(
+            library.components[0].extended_primitive_information[0]
+                .params
+                .contains(&(
+                    "SOLDERMASKEXPANSION_MANUAL".to_string(),
+                    "3.2500mil".to_string()
+                ))
+        );
+        let records = crate::altium::merge::pcblib_records_from_library(&library).unwrap();
+        assert_native_custom_regions(
+            &records.components[0].data,
+            &[("TAB", LAYER_BOTTOM)],
+            32_500,
+        );
+    }
+
+    #[test]
+    fn real_footprint_keeps_each_irregular_pad_separate() {
+        let payload = serde_json::from_str(include_str!(
+            "../../tests/fixtures/lceda_footprint_c29073231.json"
+        ))
+        .unwrap();
+        let library = build_pcblib_from_clean_payload(&payload, "QFN-custom-pads", None).unwrap();
+        let records = crate::altium::merge::pcblib_records_from_library(&library).unwrap();
+        let expected = ["1", "15", "7", "9", "6"].map(|name| (name, LAYER_TOP));
+        assert_native_custom_regions(&records.components[0].data, &expected, 19_685);
+    }
+
+    #[test]
+    fn anchors_fit_inside_concave_and_rotated_polygons() {
+        let outline = [
+            (-40., -8.),
+            (-10., -8.),
+            (0., -25.),
+            (50., -25.),
+            (65., -10.),
+            (65., 10.),
+            (50., 25.),
+            (0., 25.),
+            (-10., 8.),
+            (-40., 8.),
+        ];
+        for degrees in [0.0_f64, 37.0, 90.0, 180.0] {
+            let angle = degrees.to_radians();
+            let transform = |x: f64, y: f64| RawPoint {
+                x: 123.0 + x * angle.cos() - y * angle.sin(),
+                y: -74.0 + x * angle.sin() + y * angle.cos(),
+            };
+            let points: Vec<_> = outline.iter().map(|&(x, y)| transform(x, y)).collect();
+            let (center, diameter) = custom_pad_anchor(&points, transform(-30., 0.));
+            assert!(diameter > 30.0);
+            assert!(inside_polygon(center, &points));
+            for (&a, &b) in points
+                .iter()
+                .zip(points.iter().cycle().skip(1))
+                .take(points.len())
+            {
+                assert!(distance_to_segment(center, a, b) > diameter / 2.0);
+            }
+        }
     }
 }

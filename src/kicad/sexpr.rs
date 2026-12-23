@@ -4,7 +4,7 @@ use std::ops::Range;
 use crate::error::{AppError, Result};
 
 #[derive(Debug)]
-pub(super) struct Node {
+pub(crate) struct Node {
     pub span: Range<usize>,
     pub atom: Option<String>,
     pub children: Vec<Node>,
@@ -20,7 +20,7 @@ impl Node {
     }
 }
 
-pub(super) fn parse(text: &str) -> Result<Node> {
+pub(crate) fn parse(text: &str) -> Result<Node> {
     let mut offset = 0;
     whitespace(text, &mut offset);
     let node = node(text, &mut offset, 0)?;
@@ -118,7 +118,7 @@ fn node(text: &str, offset: &mut usize, depth: usize) -> Result<Node> {
     })
 }
 
-pub(super) fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     format!(
         "\"{}\"",
         text.replace('\\', "\\\\")
@@ -129,7 +129,7 @@ pub(super) fn quote(text: &str) -> String {
     )
 }
 
-pub(super) fn replace(text: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+pub(crate) fn replace(text: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     edits.sort_by_key(|(span, _)| span.start);
     let mut result = text.to_owned();
     for (span, value) in edits.into_iter().rev() {

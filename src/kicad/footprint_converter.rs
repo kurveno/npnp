@@ -1,3 +1,4 @@
+use crate::cli::KicadVersion;
 use crate::easyeda::svg_parser::{SvgCommand, parse_svg_path};
 use crate::easyeda::{ComponentData, FootprintImporter};
 use crate::error::Result;
@@ -13,6 +14,7 @@ pub fn convert_footprint(
     component_data: &ComponentData,
     lib_manager: &LibraryManager,
     lcsc_id: &str,
+    placement: Option<crate::model_placement::Placement>,
 ) -> Result<()> {
     // Use LCSC ID as unique identifier to prevent name collisions
     let footprint_name = format!("{}_{}", sanitize_name(&component_data.title), lcsc_id);
@@ -23,14 +25,11 @@ pub fn convert_footprint(
         && args.targets_model_3d()
     {
         // Use LCSC ID as unique identifier to prevent name collisions
-        let model_name =
-            crate::util::component_identity_name(&sanitize_name(&model_info.title), lcsc_id);
+        let model_name = format!("{}_{}", sanitize_name(&model_info.title), lcsc_id);
 
         // Prefer STEP format as it's more widely supported
         let model_lib_name = lib_manager.model_lib_name();
         let model_dir_name = lib_manager.model_dir_name();
-        // Default to project-relative paths (KIPRJMOD) for easier setup;
-        // --project-relative forces the library-variable form.
         let model_path = if args.project_relative {
             format!("${{KIPRJMOD}}/{}/{}.step", model_dir_name, model_name)
         } else {
@@ -40,17 +39,28 @@ pub fn convert_footprint(
             )
         };
 
-        ki_footprint.model_3d = Some(kicad::Ki3dModel {
-            path: model_path,
-            // The model's own coordinates already place it: its rotation is the only thing the
-            // exported footprint adds, and the STEP itself is lifted onto the board plane when it
-            // is written (see `crate::step_model`).
-            offset: (0.0, 0.0, 0.0),
-            scale: (1.0, 1.0, 1.0),
-            rotate: (
+        // EasyEDA records where the model sits on the footprint; the STEP keeps its own
+        // geometry and the model block carries the placement, as the Cadence export does.
+        let placement = placement.unwrap_or(crate::model_placement::Placement {
+            rotation: [
                 0.0,
                 0.0,
                 crate::util::model_rotation_z(model_info.rotation_z),
+            ],
+            offset: [0.0; 3],
+        });
+        ki_footprint.model_3d = Some(kicad::Ki3dModel {
+            path: model_path,
+            offset: (
+                placement.offset[0],
+                placement.offset[1],
+                placement.offset[2],
+            ),
+            scale: (1.0, 1.0, 1.0),
+            rotate: (
+                placement.rotation[0],
+                placement.rotation[1],
+                placement.rotation[2],
             ),
         });
     }
@@ -71,6 +81,61 @@ pub fn convert_footprint(
     Ok(())
 }
 
+/// The footprint's pads in the units the model placement works in: millimetres, EasyEDA's
+/// Y-down frame, relative to the footprint origin.
+///
+/// A polygon pad is written to the footprint as a custom pad with a near-zero nominal
+/// size and its copper contour in the primitives, so its real extent comes from that
+/// contour: leaving it at 0.01 px made the pad a point for the model fit, which is how
+/// the SOT-89 (C41375123) got turned away from its recorded pose.
+pub fn model_pads(footprint: &kicad::KiFootprint) -> Vec<crate::model_placement::PadRef> {
+    footprint
+        .pads
+        .iter()
+        .filter(|pad| !pad.number.trim().is_empty())
+        .map(|pad| {
+            let mut at = [pad.pos_x * 0.254, pad.pos_y * 0.254];
+            let mut size = [pad.size_x * 0.254, pad.size_y * 0.254];
+            if let Some((min, max)) = pad.polygon.as_deref().and_then(polygon_extent) {
+                // The contour is in millimetres, relative to the pad's position.
+                at = [
+                    at[0] + (min[0] + max[0]) / 2.0,
+                    at[1] + (min[1] + max[1]) / 2.0,
+                ];
+                size = [max[0] - min[0], max[1] - min[1]];
+            }
+            crate::model_placement::PadRef {
+                at,
+                size,
+                hole: pad.drill.as_ref().map(|drill| drill.diameter * 0.254),
+            }
+        })
+        .collect()
+}
+
+/// Bounding box of the `(xy X Y)` points in a polygon pad's primitive text.
+fn polygon_extent(text: &str) -> Option<([f64; 2], [f64; 2])> {
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    let mut any = false;
+    let mut rest = text;
+    while let Some(index) = rest.find("(xy ") {
+        rest = &rest[index + 4..];
+        let end = rest.find(')')?;
+        let mut values = rest[..end]
+            .split_whitespace()
+            .filter_map(|value| value.parse::<f64>().ok());
+        let (Some(x), Some(y)) = (values.next(), values.next()) else {
+            continue;
+        };
+        min = [min[0].min(x), min[1].min(y)];
+        max = [max[0].max(x), max[1].max(y)];
+        any = true;
+        rest = &rest[end..];
+    }
+    any.then_some((min, max))
+}
+
 /// Convert EasyEDA footprint data into the EDA-neutral `KiFootprint` model.
 ///
 /// Coordinates stay in EasyEDA units (1 px = 10 mil) with Y pointing down, relative
@@ -81,7 +146,7 @@ pub fn build_ki_footprint(
     footprint_name: &str,
 ) -> Result<kicad::KiFootprint> {
     let ee_footprint = FootprintImporter::parse(&component_data.package_detail)?;
-    let converter = Converter::new();
+    let converter = Converter::new(KicadVersion::V6);
 
     // Convert EasyEDA footprint to KiCad footprint
     let mut ki_footprint = kicad::KiFootprint {
@@ -381,8 +446,17 @@ pub fn build_ki_footprint(
                                 mid_angle += std::f64::consts::PI;
                             }
 
-                            let mid_x = cx + rx * mid_angle.cos();
-                            let mid_y = cy + ry * mid_angle.sin();
+                            let (mid_x, mid_y) = converter
+                                .svg_arc_points(
+                                    (start_x, start_y),
+                                    (end_x, end_y),
+                                    (*rx, *ry),
+                                    *angle,
+                                    *large_arc,
+                                    *sweep,
+                                )
+                                .map(|[_, mid, _]| mid)
+                                .unwrap_or((cx + rx * mid_angle.cos(), cy + ry * mid_angle.sin()));
 
                             let adj_start_x = start_x - component_data.package_bbox_x;
                             let adj_start_y = start_y - component_data.package_bbox_y;
@@ -691,7 +765,7 @@ mod tests {
 
     #[test]
     fn generates_front_courtyard_when_missing() {
-        let converter = Converter::new();
+        let converter = Converter::new(KicadVersion::V6);
         let mut footprint = footprint_with_single_pad();
 
         add_generated_courtyard_if_missing(&mut footprint, &converter);
@@ -713,7 +787,7 @@ mod tests {
 
     #[test]
     fn preserves_existing_courtyard() {
-        let converter = Converter::new();
+        let converter = Converter::new(KicadVersion::V6);
         let mut footprint = footprint_with_single_pad();
         footprint.lines.push(kicad::KiLine {
             start_x: -1.0,

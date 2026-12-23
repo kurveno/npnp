@@ -12,18 +12,22 @@ use tokio::sync::{Mutex, OnceCell};
 
 const MAX_REQUEST_ATTEMPTS: u32 = 4;
 const RETRY_BASE_DELAY_MS: u64 = 250;
-const STEP_DOWNLOAD_ATTEMPTS: u32 = 2;
-/// Detailed models reach 10 MB; through the easyeda.com mirror one can take well
-/// over a minute.
+const STEP_DOWNLOAD_ATTEMPTS: u32 = 3;
+/// Detailed models reach 10 MB; on a slow route (lceda.cn unreachable, easyeda.com
+/// mirror) one takes well over a minute.
 const STEP_DOWNLOAD_TOTAL_TIMEOUT_SECS: u64 = 180;
-const STEP_DOWNLOAD_STALL_TIMEOUT_SECS: u64 = 20;
+/// A slow proxy route can pause a transfer for half a minute and then go on.
+const STEP_DOWNLOAD_STALL_TIMEOUT_SECS: u64 = 45;
+/// Models downloaded at once by the whole process (previews run on threads of
+/// their own); more than a few at a time only makes every one of them stall.
+static STEP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 const UPSTREAM_BLOCK_RETRY_DELAY_MS: u64 = 10_000;
 const UPSTREAM_BLOCK_COOLDOWN_MS: u64 = 45_000;
 const COMPONENT_REQUEST_INTERVAL_MS: u64 = 150;
 const MODEL_REQUEST_INTERVAL_MS: u64 = 150;
 const MODEL_DOWNLOAD_BASE_URL: &str = "https://modules.lceda.cn/qAxj6KHrDKw4blvCG8QJPs7Y";
-/// The same models on EasyEDA's international host, used when the lceda.cn host
-/// is not reachable from the user's network (seen as a TLS handshake failure).
+/// Same models on EasyEDA's international host; used when the lceda.cn host is not
+/// reachable from the user's network (seen as a TLS handshake failure).
 const MODEL_DOWNLOAD_MIRROR_URL: &str = "https://modules.easyeda.com/qAxj6KHrDKw4blvCG8QJPs7Y";
 /// How many downloaded models the cache keeps.
 ///
@@ -43,10 +47,6 @@ pub struct EasyedaApi {
     step_cache: DownloadCache,
     component_gate: Arc<Mutex<RequestGate>>,
     model_gate: Arc<Mutex<RequestGate>>,
-    /// Which of [`COMPONENT_API_HOSTS`] answered last. The primary host blocks
-    /// whole networks — it answers 403 with an HTML page for every id — so the
-    /// mirror is remembered instead of being rediscovered for every component.
-    preferred_host: std::sync::atomic::AtomicUsize,
 }
 
 /// Where a downloaded model goes.
@@ -79,13 +79,30 @@ fn shared_client(for_models: bool) -> Client {
         Client::builder()
             .user_agent(format!("npnp/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(5))
-            .read_timeout(std::time::Duration::from_secs(30))
+            .read_timeout(std::time::Duration::from_secs(60))
             .pool_max_idle_per_host(idle_per_host)
             .http2_adaptive_window(true)
             .build()
             .expect("Failed to create HTTP client")
     })
     .clone()
+}
+
+/// One request pace per kind of request for the whole process.
+///
+/// Each part preview builds its own [`EasyedaApi`] on its own thread; with a gate
+/// per instance, pasting forty numbers sent forty requests to EasyEDA at once and
+/// the ones it turned away showed "preview failed". Sharing the gate spaces them
+/// out like the requests of one export.
+fn shared_gate(for_models: bool) -> Arc<Mutex<RequestGate>> {
+    static COMPONENT_GATE: OnceLock<Arc<Mutex<RequestGate>>> = OnceLock::new();
+    static MODEL_GATE: OnceLock<Arc<Mutex<RequestGate>>> = OnceLock::new();
+    let cell = if for_models {
+        &MODEL_GATE
+    } else {
+        &COMPONENT_GATE
+    };
+    Arc::clone(cell.get_or_init(|| Arc::new(Mutex::new(RequestGate::new()))))
 }
 
 #[derive(Debug)]
@@ -107,9 +124,8 @@ impl EasyedaApi {
             client: shared_client(false),
             model_client: shared_client(true),
             step_cache: Arc::new(Mutex::new(HashMap::new())),
-            component_gate: Arc::new(Mutex::new(RequestGate::new())),
-            model_gate: Arc::new(Mutex::new(RequestGate::new())),
-            preferred_host: std::sync::atomic::AtomicUsize::new(0),
+            component_gate: shared_gate(false),
+            model_gate: shared_gate(true),
         }
     }
 
@@ -138,53 +154,17 @@ impl EasyedaApi {
         Err(last_error.expect("retry loop should preserve the last error"))
     }
 
-    /// The hosts that serve the same component API.
-    ///
-    /// `easyeda.com` is the international site and `lceda.cn` is the Chinese
-    /// mirror of the same EasyEDA data. The international host blocks whole
-    /// networks (403 and an HTML page for every id, from a proxy or not) while
-    /// the mirror keeps answering, so a blocked host has to be a reason to try
-    /// the other one rather than to wait on it.
-    const COMPONENT_API_HOSTS: [&'static str; 2] = ["https://easyeda.com", "https://lceda.cn"];
-
     async fn get_component_data_once(&self, lcsc_id: &str) -> Result<ComponentData> {
-        use std::sync::atomic::Ordering;
-        let preferred = self.preferred_host.load(Ordering::Relaxed);
-        let mut blocked = None;
-        for offset in 0..Self::COMPONENT_API_HOSTS.len() {
-            let index = (preferred + offset) % Self::COMPONENT_API_HOSTS.len();
-            let host = Self::COMPONENT_API_HOSTS[index];
-            match self.fetch_component_from(host, lcsc_id).await {
-                Ok(data) => {
-                    self.preferred_host.store(index, Ordering::Relaxed);
-                    return Ok(data);
-                }
-                Err(error) if is_upstream_block_error(&error) => {
-                    log::warn!("{} blocked {}: trying the next host", host, lcsc_id);
-                    blocked = Some(error);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        // Every host refused: this is when the batch really does have to wait.
-        extend_request_cooldown(
-            &self.component_gate,
-            Duration::from_millis(UPSTREAM_BLOCK_COOLDOWN_MS),
-        )
-        .await;
-        Err(blocked.unwrap_or_else(|| {
-            EasyedaError::InvalidData(format!("no API host answered for {lcsc_id}")).into()
-        }))
-    }
-
-    async fn fetch_component_from(&self, host: &str, lcsc_id: &str) -> Result<ComponentData> {
         wait_for_request_slot(
             &self.component_gate,
             Duration::from_millis(COMPONENT_REQUEST_INTERVAL_MS),
         )
         .await;
 
-        let url = format!("{host}/api/products/{lcsc_id}/components?version=6.4.19.5");
+        let url = format!(
+            "https://easyeda.com/api/products/{}/components?version=6.4.19.5",
+            lcsc_id
+        );
 
         log::debug!("Fetching component data for {}", lcsc_id);
 
@@ -209,8 +189,13 @@ impl EasyedaApi {
                 return Err(EasyedaError::ComponentNotFound(lcsc_id.to_string()).into());
             }
             let message = summarize_http_error_body(message);
-            // The caller decides what a block means: one host refusing is a
-            // reason to ask the mirror, not to hold the whole batch.
+            if is_upstream_block_status(status, &message) {
+                extend_request_cooldown(
+                    &self.component_gate,
+                    Duration::from_millis(UPSTREAM_BLOCK_COOLDOWN_MS),
+                )
+                .await;
+            }
             return Err(EasyedaError::HttpStatus {
                 lcsc_id: lcsc_id.to_string(),
                 status,
@@ -236,6 +221,14 @@ impl EasyedaApi {
             .into());
         }
 
+        Self::component_from_response(lcsc_id, api_response)
+    }
+
+    /// EasyEDA's component response turned into the part's data.
+    pub fn component_from_response(
+        lcsc_id: &str,
+        api_response: ApiResponse,
+    ) -> Result<ComponentData> {
         let result = api_response
             .result
             .ok_or_else(|| EasyedaError::InvalidData("Missing result field".to_string()))?;
@@ -512,21 +505,43 @@ impl EasyedaApi {
 
         let result = cell
             .get_or_init(|| async {
-                let bytes = match self
-                    .download_with_retry(&url, "STEP", uuid, ModelSink::Memory)
-                    .await
-                {
-                    Ok(bytes) => Ok(bytes),
-                    Err(primary) => {
-                        log::warn!(
-                            "STEP download from lceda.cn failed ({primary}); trying easyeda.com"
-                        );
-                        self.download_with_retry(&mirror, "STEP", uuid, ModelSink::Memory)
-                            .await
-                            .map_err(|mirror_err| format!("{primary}; mirror: {mirror_err}"))
+                // A model downloaded before (by a preview, or an earlier export) is
+                // read from the disk cache: a big one takes ten seconds and more.
+                if let Some(bytes) = read_cached_step(uuid) {
+                    return Ok(Arc::new(bytes));
+                }
+                // Once lceda.cn has failed (it cannot be reached from some
+                // networks), go to the mirror straight away.
+                let bytes = if LCEDA_UNREACHABLE.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.download_with_retry(&mirror, "STEP", uuid, ModelSink::Memory)
+                        .await
+                        .map_err(|err| format!("mirror: {err}"))
+                } else {
+                    match self
+                        .download_with_retry(&url, "STEP", uuid, ModelSink::Memory)
+                        .await
+                    {
+                        Ok(bytes) => Ok(bytes),
+                        Err(primary) => {
+                            log::warn!(
+                                "STEP download from lceda.cn failed ({primary}); trying easyeda.com"
+                            );
+                            let mirrored = self
+                                .download_with_retry(&mirror, "STEP", uuid, ModelSink::Memory)
+                                .await
+                                .map_err(|mirror_err| format!("{primary}; mirror: {mirror_err}"));
+                            if mirrored.is_ok() {
+                                LCEDA_UNREACHABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            mirrored
+                        }
                     }
                 };
-                bytes.map(|bytes| Arc::new(bytes.expect("a memory download returns its bytes")))
+                bytes.map(|bytes| {
+                    let bytes = bytes.expect("a memory download returns its bytes");
+                    write_cached_step(uuid, &bytes);
+                    Arc::new(bytes)
+                })
             })
             .await
             .clone();
@@ -549,22 +564,16 @@ impl EasyedaApi {
     /// hold one model in memory per parallel part while they are in flight.
     pub async fn download_3d_step_to_file(&self, uuid: &str, path: &Path) -> Result<()> {
         let url = format!("{MODEL_DOWNLOAD_BASE_URL}/{uuid}");
-        let mirror = format!("{MODEL_DOWNLOAD_MIRROR_URL}/{uuid}");
-        match self
+        if let Err(primary) = self
             .download_with_retry(&url, "STEP", uuid, ModelSink::File(path))
             .await
         {
-            Ok(_) => Ok(()),
-            Err(primary) => {
-                log::warn!("STEP download from lceda.cn failed ({primary}); trying easyeda.com");
-                self.download_with_retry(&mirror, "STEP", uuid, ModelSink::File(path))
-                    .await
-                    .map(|_| ())
-                    .map_err(|mirror_err| {
-                        crate::error::AppError::Other(format!("{primary}; mirror: {mirror_err}"))
-                    })
-            }
+            log::warn!("STEP download from lceda.cn failed ({primary}); trying easyeda.com");
+            let mirror = format!("{MODEL_DOWNLOAD_MIRROR_URL}/{uuid}");
+            self.download_with_retry(&mirror, "STEP", uuid, ModelSink::File(path))
+                .await?;
         }
+        Ok(())
     }
 
     /// Keeps the cache to [`CACHED_MODELS`] finished downloads, oldest first, so
@@ -609,7 +618,7 @@ impl EasyedaApi {
 
             let result = tokio::time::timeout(
                 Duration::from_secs(STEP_DOWNLOAD_TOTAL_TIMEOUT_SECS),
-                self.download_once(url, model_type, uuid, sink),
+                self.download_once(url, model_type, uuid, sink, attempt > 1),
             )
             .await;
 
@@ -644,7 +653,9 @@ impl EasyedaApi {
         model_type: &str,
         uuid: &str,
         sink: ModelSink<'_>,
+        plain: bool,
     ) -> Result<Option<Vec<u8>>> {
+        let _slot = STEP_SLOTS.acquire().await.ok();
         wait_for_request_slot(
             &self.model_gate,
             Duration::from_millis(MODEL_REQUEST_INTERVAL_MS),
@@ -653,13 +664,13 @@ impl EasyedaApi {
 
         // Models are STEP text, which compresses several times over, so the client is
         // left to ask for a compressed body (`gzip` is enabled for reqwest and is
-        // decoded transparently).
-        let response = self
-            .model_client
-            .get(url)
-            .send()
-            .await
-            .map_err(EasyedaError::ApiRequest)?;
+        // decoded transparently). A retry asks for the plain body: a compressed one
+        // cut off by a flaky route fails as "error decoding response body".
+        let mut request = self.model_client.get(url);
+        if plain {
+            request = request.header(reqwest::header::ACCEPT_ENCODING, "identity");
+        }
+        let response = request.send().await.map_err(EasyedaError::ApiRequest)?;
 
         let status = response.status();
         if !status.is_success() {
@@ -783,17 +794,6 @@ impl Default for EasyedaApi {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Whether the host refused the request outright, which is what makes another
-/// host worth trying.
-fn is_upstream_block_error(error: &AppError) -> bool {
-    matches!(
-        error,
-        AppError::Easyeda(EasyedaError::HttpStatus {
-            status, message, ..
-        }) if is_upstream_block_status(*status, message)
-    )
 }
 
 fn should_retry_app_error(error: &AppError) -> bool {
@@ -930,38 +930,6 @@ fn is_not_found_api_message(message: &str) -> bool {
         || message.contains("component does not")
 }
 
-/// Where EasyEDA places the 3D model, from the `SVGNODE` attributes.
-///
-/// `c_origin` is the model centre and `z` lifts it off the board; without them a
-/// target that carries the model itself has nothing to align it with.
-fn model_placement(attrs: &serde_json::Value) -> Option<crate::easyeda::models::ModelPlacement> {
-    let numbers = |key: &str| -> Vec<f64> {
-        let text = match attrs.get(key) {
-            Some(serde_json::Value::String(text)) => text.clone(),
-            Some(serde_json::Value::Number(number)) => number.to_string(),
-            _ => String::new(),
-        };
-        text.split(',')
-            .filter_map(|part| part.trim().parse::<f64>().ok())
-            .collect()
-    };
-    let origin = numbers("c_origin");
-    if origin.len() < 2 {
-        return None;
-    }
-    let rotation = numbers("c_rotation");
-    Some(crate::easyeda::models::ModelPlacement {
-        origin_x: origin[0],
-        origin_y: origin[1],
-        z: numbers("z").first().copied().unwrap_or(0.0),
-        rotation: [
-            rotation.first().copied().unwrap_or(0.0),
-            rotation.get(1).copied().unwrap_or(0.0),
-            rotation.get(2).copied().unwrap_or(0.0),
-        ],
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1016,19 +984,66 @@ mod tests {
             Duration::from_millis(UPSTREAM_BLOCK_RETRY_DELAY_MS * 2)
         );
     }
+}
 
-    #[test]
-    fn only_a_blanket_refusal_sends_the_request_to_the_other_host() {
-        let blocked = AppError::Easyeda(EasyedaError::HttpStatus {
-            lcsc_id: "C1".to_string(),
-            status: StatusCode::FORBIDDEN,
-            message: "upstream returned an HTML error page".to_string(),
-        });
-        assert!(is_upstream_block_error(&blocked));
+/// `c_origin` / `z` / `c_rotation` of an EasyEDA `outline3D` node.
+fn model_placement(attrs: &serde_json::Value) -> Option<crate::easyeda::models::ModelPlacement> {
+    let numbers = |key: &str| -> Vec<f64> {
+        let text = match attrs.get(key) {
+            Some(serde_json::Value::String(text)) => text.clone(),
+            Some(serde_json::Value::Number(number)) => number.to_string(),
+            _ => String::new(),
+        };
+        text.split(',')
+            .filter_map(|part| part.trim().parse::<f64>().ok())
+            .collect()
+    };
+    let origin = numbers("c_origin");
+    if origin.len() < 2 {
+        return None;
+    }
+    let rotation = numbers("c_rotation");
+    Some(crate::easyeda::models::ModelPlacement {
+        origin_x: origin[0],
+        origin_y: origin[1],
+        z: numbers("z").first().copied().unwrap_or(0.0),
+        rotation: [
+            rotation.first().copied().unwrap_or(0.0),
+            rotation.get(1).copied().unwrap_or(0.0),
+            rotation.get(2).copied().unwrap_or(0.0),
+        ],
+    })
+}
 
-        // A part that does not exist is not a reason to ask the mirror: the
-        // answer would be the same, and two hosts would be asked per typo.
-        let missing = AppError::Easyeda(EasyedaError::ComponentNotFound("C1".to_string()));
-        assert!(!is_upstream_block_error(&missing));
+/// Set once lceda.cn failed and the easyeda.com mirror answered.
+static LCEDA_UNREACHABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Downloaded STEP models, kept on disk by model uuid.
+fn step_cache_path(uuid: &str) -> Option<std::path::PathBuf> {
+    let uuid: String = uuid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    (!uuid.is_empty()).then(|| {
+        std::env::temp_dir()
+            .join("seex_step_cache")
+            .join(format!("{uuid}.step"))
+    })
+}
+
+fn read_cached_step(uuid: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(step_cache_path(uuid)?).ok()?;
+    // A cut-off file is not a model: STEP files end with their terminator.
+    let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]).to_string();
+    tail.contains("END-ISO-10303-21").then_some(bytes)
+}
+
+fn write_cached_step(uuid: &str, bytes: &[u8]) {
+    let Some(path) = step_cache_path(uuid) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let partial = path.with_extension("part");
+    if std::fs::write(&partial, bytes).is_ok() {
+        let _ = std::fs::rename(&partial, &path);
     }
 }

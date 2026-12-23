@@ -21,6 +21,15 @@ const BODY_LINE_WIDTH_INDEX: i32 = 1;
 const GRAPHIC_LINE_WIDTH_INDEX: i32 = 1;
 const PIN_LENGTH_UNITS: f64 = 20.0;
 const MIN_INDUCTOR_PIN_LENGTH_UNITS: f64 = 10.0;
+/// How far a pin's body-side end may sit past the drawing before the pin counts as
+/// stopping short of the body. Real gaps are whole grid units, rounding noise is not.
+const PIN_ATTACH_TOLERANCE_UNITS: f64 = 0.01;
+/// How much of a symbol's drawing a closed outline has to cover before the pins may
+/// attach to it. A symbol can be drawn with one closed outline only because of a
+/// decoration, like the emitter arrow of a transistor: its bounds are then a small
+/// corner of the symbol, and pinning the pins to it stretched them right across the
+/// body (C124482, 2N3904). Real bodies cover a large part of their own drawing.
+const MIN_BODY_AREA_SHARE: f64 = 0.25;
 
 #[derive(Debug, Clone, Default)]
 pub struct SchlibMetadata {
@@ -1173,7 +1182,10 @@ fn file_header_bytes(components: &[Component]) -> Vec<u8> {
     params.push("WEIGHT", schlib_weight(components).to_string());
     params.push("MINORVERSION", "2");
     params.push("FONTIDCOUNT", "1");
-    params.push("SIZE1", "4");
+    // The library's default text size, in points. It has to stay at 10: some Altium
+    // versions show a smaller value as 4pt, and the merged-library writer
+    // (`altium::merge` and `schlib_common`) already writes 10.
+    params.push("SIZE1", "10");
     params.push("FONTNAME1", "Times New Roman");
     params.push("USEMBCS", "T");
     params.push("ISBOC", "T");
@@ -1538,38 +1550,62 @@ fn text_orientation_from_rotation(rotation: f64) -> u8 {
 fn pin_orientation_from_easyeda_rotation(rotation: f64) -> u8 {
     ((common::normalize_angle(rotation) / 90.0).round() as i32).rem_euclid(4) as u8
 }
+/// Altium draws a pin from its location outwards, so the orientation is the direction
+/// pointing away from the body — the opposite of the direction EasyEDA grows the pin in.
+fn pin_orientation_outward_from_body(rotation: f64) -> u8 {
+    (pin_orientation_from_easyeda_rotation(rotation) + 2) % 4
+}
+/// The end of an EasyEDA pin that meets the symbol body.
+///
+/// EasyEDA stores the connection point and the direction the pin grows in, so the
+/// body-side end is the connection point moved along that direction.
+fn pin_inner_end(pin: &PinRaw, length_units: f64) -> (f64, f64) {
+    let (dx, dy) = match pin_orientation_from_easyeda_rotation(pin.rotation_degrees) {
+        0 => (length_units, 0.0),
+        1 => (0.0, length_units),
+        2 => (-length_units, 0.0),
+        _ => (0.0, -length_units),
+    };
+    (pin.x_units + dx, pin.y_units + dy)
+}
 fn source_pin_geometry(
     pin: &PinRaw,
     source_length_units: f64,
     graphics_bounds: Option<common::Bounds>,
     min_attached_length_units: f64,
 ) -> PinGeometry {
-    let mut orientation = pin_orientation_from_easyeda_rotation(pin.rotation_degrees);
+    let mut orientation = pin_orientation_outward_from_body(pin.rotation_degrees);
     let mut length_units = source_length_units;
-    let mut location_x_units = pin.x_units;
-    let mut location_y_units = pin.y_units;
+    let (inner_x_units, inner_y_units) = pin_inner_end(pin, source_length_units);
+    let mut location_x_units = inner_x_units;
+    let mut location_y_units = inner_y_units;
     let mut attached_to_body = false;
 
     if let Some(bounds) = graphics_bounds {
+        // Move a pin onto the body only when it does not already reach the drawing.
+        // Clamping every pin to the drawing's bounds dragged attached pins away from
+        // the body whenever a decoration reached further out than the body itself:
+        // C908571 draws a polarity dot left of the winding, so the bounds start at the
+        // dot and its left pins ended up floating between the dot and the coil.
         let horizontal = matches!(orientation, 0 | 2);
         if horizontal {
-            if pin.x_units <= bounds.min_x_units {
+            if inner_x_units < bounds.min_x_units - PIN_ATTACH_TOLERANCE_UNITS {
                 orientation = 2;
                 length_units = bounds.min_x_units - pin.x_units;
                 location_x_units = bounds.min_x_units;
                 attached_to_body = true;
-            } else if pin.x_units >= bounds.max_x_units {
+            } else if inner_x_units > bounds.max_x_units + PIN_ATTACH_TOLERANCE_UNITS {
                 orientation = 0;
                 length_units = pin.x_units - bounds.max_x_units;
                 location_x_units = bounds.max_x_units;
                 attached_to_body = true;
             }
-        } else if pin.y_units <= bounds.min_y_units {
+        } else if inner_y_units < bounds.min_y_units - PIN_ATTACH_TOLERANCE_UNITS {
             orientation = 3;
             length_units = bounds.min_y_units - pin.y_units;
             location_y_units = bounds.min_y_units;
             attached_to_body = true;
-        } else if pin.y_units >= bounds.max_y_units {
+        } else if inner_y_units > bounds.max_y_units + PIN_ATTACH_TOLERANCE_UNITS {
             orientation = 1;
             length_units = pin.y_units - bounds.max_y_units;
             location_y_units = bounds.max_y_units;
@@ -1579,8 +1615,8 @@ fn source_pin_geometry(
 
     if !length_units.is_finite() || length_units <= 0.000001 {
         length_units = source_length_units;
-        location_x_units = pin.x_units;
-        location_y_units = pin.y_units;
+        location_x_units = inner_x_units;
+        location_y_units = inner_y_units;
         attached_to_body = false;
     }
 
@@ -1793,10 +1829,22 @@ impl PartRaw {
             .iter()
             .map(|(_, area)| *area)
             .fold(0.0_f64, f64::max);
+        let drawing_area = self
+            .graphics_bounds()
+            .map(|bounds| {
+                (bounds.max_x_units - bounds.min_x_units).abs()
+                    * (bounds.max_y_units - bounds.min_y_units).abs()
+            })
+            .unwrap_or(0.0);
         if largest_area > 0.0 {
             let mut body_bounds = common::OptionalBounds::default();
             for (bounds, area) in closed_polylines {
                 if area + 1e-9 < largest_area * 0.5 {
+                    continue;
+                }
+                // A closed outline that fills only a corner of the drawing is a
+                // decoration, not the body the pins end on.
+                if drawing_area > 0.0 && area + 1e-9 < drawing_area * MIN_BODY_AREA_SHARE {
                     continue;
                 }
                 body_bounds.update_x(bounds.min_x_units, bounds.max_x_units);
@@ -2153,6 +2201,31 @@ mod tests {
     }
 
     #[test]
+    fn writes_the_library_default_text_size_in_points() {
+        // Some Altium versions show the 4pt the header used to carry. 10pt matches
+        // `schlib_common` and the merged-library writer.
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("export_schlib_font_{timestamp}.SchLib"));
+        let component = build_component_from_payload(&sample_payload(), "TEST/COMP").unwrap();
+
+        super::write_schlib(&component, &path).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let mut compound = cfb::CompoundFile::open(file).unwrap();
+        let mut header_stream = compound.open_stream("/FileHeader").unwrap();
+        let mut header = Vec::new();
+        header_stream.read_to_end(&mut header).unwrap();
+        let header_text = String::from_utf8_lossy(&header);
+
+        assert!(header_text.contains("|FONTIDCOUNT=1|"));
+        assert!(header_text.contains("|SIZE1=10|"));
+        assert!(header_text.contains("|FONTNAME1=Times New Roman|"));
+    }
+
+    #[test]
     fn writes_multi_component_schlib_with_unique_section_keys() {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2324,6 +2397,119 @@ mod tests {
         );
     }
 
+    #[test]
+    fn transistor_arrow_does_not_shrink_the_pin_attachment_body() {
+        // C124482 (2N3904). Its only closed outline is the emitter arrow, which sits in
+        // one corner of the drawing. The pins used to attach to that corner, so the base
+        // pin crossed the base bar and the collector pin started inside the symbol and
+        // ran far past its tip.
+        let payload = json!({"result": {"dataStr": r#"["DOCTYPE","SYMBOL","1.1"]
+["PART","2N3904BU.1",{"BBOX":[-0.5,-10.5,10.5,10.5]}]
+["PIN","e3",1,null,-10,0,10,0,null,0,0,1]
+["ATTR","e5","e3","NUMBER","2",false,false,0,-0.91498,0,"st4",0]
+["PIN","e7",1,null,10,20,10,270,null,0,0,1]
+["ATTR","e9","e7","NUMBER","3",false,false,9,8.08502,90,"st3",0]
+["PIN","e11",1,null,10,-20,10,90,null,0,0,1]
+["ATTR","e13","e11","NUMBER","1",false,false,9,-11.91498,90,"st4",0]
+["POLY","e15",[10,10,0,3],0,"st1",0]
+["POLY","e16",[0,-3,10,-10],0,"st1",0]
+["POLY","e17",[0,9,0,-9],0,"st1",0]
+["POLY","e18",[10,-10,7,-5,7,-5,4,-9,4,-9,10,-10],0,"st1",0]"#}});
+
+        let component = build_component_from_payload(&payload, "TEST/TRANSISTOR").unwrap();
+        let pin = |designator: &str| {
+            component
+                .pins
+                .iter()
+                .find(|pin| pin.designator == designator)
+                .unwrap()
+        };
+
+        // The base pin ends on the base bar at x = 0 and reaches back to x = -10.
+        assert_eq!(pin("2").location.x_raw, common::raw_from_symbol_units(0.0));
+        assert_eq!(pin("2").location.y_raw, 0);
+        assert_eq!(pin("2").length_raw, common::raw_from_symbol_units(10.0));
+        assert_eq!(pin("2").orientation, 2);
+
+        // Collector and emitter keep their 10 units as well, instead of growing to the
+        // arrow's corner (25 and 14 units before).
+        assert_eq!(pin("3").location.y_raw, common::raw_from_symbol_units(10.0));
+        assert_eq!(pin("3").length_raw, common::raw_from_symbol_units(10.0));
+        assert_eq!(pin("3").orientation, 1);
+        assert_eq!(
+            pin("1").location.y_raw,
+            common::raw_from_symbol_units(-10.0)
+        );
+        assert_eq!(pin("1").length_raw, common::raw_from_symbol_units(10.0));
+        assert_eq!(pin("1").orientation, 3);
+        assert_eq!(component.polylines.len(), 4);
+    }
+
+    #[test]
+    fn pins_attach_to_the_winding_not_to_a_polarity_dot() {
+        // C908571 (common-mode choke). The winding ends at x = -10 and x = 20, but the
+        // polarity dot at (-14, 4) reaches further left than the winding, so the
+        // drawing starts at -15. Clamping the pins to the drawing moved the left pins
+        // to -15 and left a visible gap between them and the coil; the pins already
+        // reached the body and must be kept where the source draws them.
+        let payload = json!({"result": {"dataStr": r#"["DOCTYPE","SYMBOL","1.1"]
+["PART","ACM7060F-272T10.1",{"BBOX":[-15,-10.5,20.5,10.5]}]
+["PIN","e3",1,null,40,10,20,180,null,0,0,1]
+["ATTR","e5","e3","NUMBER","4",false,true,25,9.08502,0,"st3",0]
+["PIN","e7",1,null,-30,10,20,0,null,0,0,1]
+["ATTR","e9","e7","NUMBER","1",false,true,-15,9.08502,0,"st4",0]
+["PIN","e11",1,null,40,-10,20,180,null,0,0,1]
+["ATTR","e13","e11","NUMBER","3",false,true,25,-10.91498,0,"st3",0]
+["PIN","e15",1,null,-30,-10,20,0,null,0,0,1]
+["ATTR","e17","e15","NUMBER","2",false,true,-15,-10.91498,0,"st4",0]
+["ARC","e19",0,10,-5,5,-10,10,"st1",0]
+["ARC","e20",10,10,5,5,0,10,"st1",0]
+["ARC","e21",20,10,15,5,10,10,"st1",0]
+["ARC","e22",10,-10,15,-5,20,-10,"st1",0]
+["ARC","e23",0,-10,5,-5,10,-10,"st1",0]
+["ARC","e24",-10,-10,-5,-5,0,-10,"st1",0]
+["POLY","e25",[-10,2,20,2],0,"st1",0]
+["POLY","e26",[-10,-2,20,-2],0,"st1",0]
+["CIRCLE","e27",-14,4,1,"st1",0]
+["CIRCLE","e28",-14,-4,1,"st1",0]"#}});
+
+        let component = build_component_from_payload(&payload, "TEST/CHOKE").unwrap();
+        let pin = |designator: &str| {
+            component
+                .pins
+                .iter()
+                .find(|pin| pin.designator == designator)
+                .unwrap()
+        };
+
+        // The body-side end sits on the winding's end, and the pin reaches outwards.
+        let cases = [
+            ("1", -10.0, 10.0, 2),
+            ("2", -10.0, -10.0, 2),
+            ("3", 20.0, -10.0, 0),
+            ("4", 20.0, 10.0, 0),
+        ];
+        for (designator, x, y, orientation) in cases {
+            let pin = pin(designator);
+            assert_eq!(
+                (pin.location.x_raw, pin.location.y_raw),
+                (
+                    common::raw_from_symbol_units(x),
+                    common::raw_from_symbol_units(y)
+                ),
+                "pin {designator} has to meet the winding"
+            );
+            assert_eq!(
+                pin.orientation, orientation,
+                "pin {designator} points outwards"
+            );
+            assert_eq!(
+                pin.length_raw,
+                common::raw_from_symbol_units(20.0),
+                "pin {designator} keeps its drawn length"
+            );
+        }
+    }
     #[test]
     fn decorative_led_arrows_do_not_move_pin_attachment_edges() {
         let payload = json!({"result": {"dataStr": r#"["DOCTYPE","SYMBOL","1.1"]

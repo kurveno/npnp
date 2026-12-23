@@ -2,7 +2,6 @@ use super::converter::sanitize_name;
 use crate::easyeda::{ComponentData, EasyedaApi};
 use crate::error::Result;
 use crate::kicad::{KicadExportOptions, LibraryManager};
-use crate::util::component_identity_name;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,19 +66,33 @@ pub async fn convert_3d_model(
     lib_manager: &LibraryManager,
     lcsc_id: &str,
     model_status: &ModelStageStatus,
-    models: &crate::step_model::ModelCleanup,
+    placement: &mut Option<crate::model_placement::Placement>,
+    pads: &[crate::model_placement::PadRef],
+    record: Option<crate::model_placement::Record>,
 ) -> Result<ModelExportStatus> {
     let Some(model_info) = &component_data.model_3d else {
         log::warn!("No 3D model metadata available for this component");
         return Ok(ModelExportStatus::Missing);
     };
 
-    let model_name = component_identity_name(&sanitize_name(&model_info.title), lcsc_id);
+    let model_name = format!("{}_{}", sanitize_name(&model_info.title), lcsc_id);
     let step_path = lib_manager.get_step_path(&model_name);
     let need_step = args.force || !step_path.exists();
 
     if !need_step {
         log::debug!("Skipped existing STEP model: {}", model_name);
+        // The footprint still needs the placement, so read the model already on disk.
+        if let Ok(bytes) = std::fs::read(&step_path) {
+            let choice = crate::model_placement::choose_for_component(
+                component_data,
+                &bytes,
+                pads,
+                crate::model_placement::Frame::Kicad,
+                record,
+            );
+            report(lcsc_id, &choice);
+            *placement = Some(choice.placement);
+        }
         return Ok(ModelExportStatus::Skipped);
     }
 
@@ -89,12 +102,35 @@ pub async fn convert_3d_model(
 
     match result {
         Ok(step_data) => {
-            let cleaned = models.clean(lcsc_id, &step_data);
-            lib_manager.write_step_model(&model_name, cleaned.as_ref())?;
+            let step_data = args.models.clean(lcsc_id, &step_data);
+            // The outline decides where the model's own origin sits inside the model, so the
+            // placement has to be measured from the same bytes that are written.
+            let choice = crate::model_placement::choose_for_component(
+                component_data,
+                &step_data,
+                pads,
+                crate::model_placement::Frame::Kicad,
+                record,
+            );
+            report(lcsc_id, &choice);
+            *placement = Some(choice.placement);
+            lib_manager.write_step_model(&model_name, &step_data)?;
             log::debug!("Wrote STEP model: {}", model_name);
             Ok(ModelExportStatus::Written)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Says what the fit against the pads changed, so a re-export can be checked.
+fn report(lcsc_id: &str, choice: &crate::model_placement::Choice) {
+    if choice.turned_by != 0.0 || choice.recentred {
+        log::info!(
+            "{lcsc_id}: 3D model moved onto its pads (turn {:.0} degrees, recentred: {}, miss {:.2} mm)",
+            choice.turned_by,
+            choice.recentred,
+            choice.miss_mm
+        );
     }
 }
 

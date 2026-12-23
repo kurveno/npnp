@@ -1,4 +1,8 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::cli::KicadVersion;
+use crate::step_model::ModelCleanup;
 
 #[derive(Debug, Clone)]
 pub struct KicadExportOptions {
@@ -8,6 +12,9 @@ pub struct KicadExportOptions {
     pub full: bool,
     pub force: bool,
     pub project_relative: bool,
+    pub kicad_version: KicadVersion,
+    /// What happens to downloaded 3D models before they are written (logo removal).
+    pub models: Arc<ModelCleanup>,
 }
 
 impl KicadExportOptions {

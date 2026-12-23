@@ -1,31 +1,8 @@
-//! Placement of the STEP models that ship with an EasyEDA footprint.
+//! STEP measurements and optional removal of EasyEDA logos.
 //!
-//! LCEDA authors every STEP model in its own local frame, and that frame does not always match the
-//! footprint it belongs to. Two things are wrong in the models we have seen:
-//!
-//! * the underside is not on the board plane, so the part sinks into the board or floats above it.
-//!   `C2904739` (SOP-16) and `C9864` (ESOP-8) are centred on Z and sink ~0.8 mm;
-//! * the bounding box is not centred on the model's own origin, so the part misses its pads
-//!   sideways. `C347421` (TO-263-5) is drawn from its lead tips, which leaves it 7 mm off the pad
-//!   pattern, and its leads never reach the copper.
-//!
-//! Most parts (for example `C128601`, `C190794`, `C668205`) are already correct and are returned
-//! untouched.
-//!
-//! Neither target format can be trusted to fix this on its own: KiCad and Altium each have a model
-//! offset field, but they disagree about its sign, and an offset only applies where the consumer
-//! keeps the STEP as a separate model reference. A STEP file has no origin to move, so the
-//! correction is applied to the geometry itself: the part is centred on its origin on X and Y and
-//! its underside is moved onto Z = 0. Embedded bodies, exported `.step` files and both CAD tools
-//! then agree without depending on any tool's own convention.
-//!
-//! Both measurements are robust by construction: the underside is a low percentile of the vertex
-//! heights and the centre is computed from percentile trimmed extents, so stray solids and thin
-//! fins (LCEDA models carry a few) cannot drag either one. `C347421` hides a solid 12.9 mm below
-//! the package, `C37593` (MSOP-10) has a 10 vertex fin 0.55 mm below its lead feet, and `C9864` has
-//! an appendage 2.5 mm past the end of the body; none of them may decide the placement.
-//!
-//! Call [`place_step_on_board`] before writing or embedding a downloaded STEP model.
+//! Exporters keep model geometry in its local coordinate system and encode
+//! placement in the target footprint. The standalone geometry helpers remain
+//! available for callers that explicitly need a board-aligned STEP file.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -288,6 +265,8 @@ fn find_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|offset| from + offset)
 }
 
+/// What happens to the downloaded models of one export before they are written or embedded.
+///
 /// EasyEDA puts its logo on many of its STEP models. Removing it is on by default for every
 /// target: the model is rebuilt without the logo. When that cannot be done without breaking the
 /// model, the original model is exported and its part is remembered, so the run can tell the user
@@ -392,7 +371,35 @@ pub const LOGO_KEPT_PREFIX: &str = "Models with logo:";
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_model_points, place_step_on_board, underside_lift_mm};
+    use super::{
+        LOGO_KEPT_PREFIX, ModelCleanup, parse_model_points, place_step_on_board, underside_lift_mm,
+    };
+    use std::borrow::Cow;
+
+    #[test]
+    fn logo_removal_reports_the_models_that_keep_their_logo() {
+        let plain = step_with(&[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]);
+        let unreadable = b"not a STEP file".to_vec();
+
+        let models = ModelCleanup::default();
+        assert!(matches!(models.clean("C1", &plain), Cow::Borrowed(_)));
+        assert!(matches!(models.clean("C2", &unreadable), Cow::Borrowed(_)));
+        assert!(matches!(models.clean("C2", &unreadable), Cow::Borrowed(_)));
+        assert_eq!(models.removed(), 0);
+        assert_eq!(models.parts_with_logo(), ["C2"]);
+        assert_eq!(
+            models.summary_lines(),
+            [
+                "3D logo removal: ON | removed 0 | kept with logo 1".to_string(),
+                format!("{LOGO_KEPT_PREFIX} C2"),
+            ]
+        );
+
+        let off = ModelCleanup::new(false);
+        assert!(matches!(off.clean("C2", &unreadable), Cow::Borrowed(_)));
+        assert!(off.parts_with_logo().is_empty());
+        assert!(off.summary_lines()[0].contains("OFF"));
+    }
 
     fn step_with(points: &[[f64; 3]]) -> Vec<u8> {
         let mut text = String::from("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n");

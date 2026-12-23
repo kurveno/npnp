@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::sexpr::{self, Node};
 use crate::error::{AppError, Result};
@@ -421,7 +420,19 @@ pub fn merge_library_directory(
         );
     }
 
-    publish(parent, &outputs, files)?;
+    crate::merge_publish::publish(parent, &outputs, force, |stage| {
+        for output in &outputs {
+            if extension(output) != "kicad_sym" {
+                fs::create_dir(stage.join(name(output)?))?;
+            }
+        }
+        for (relative, data) in files {
+            let path = stage.join(relative);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, data)?;
+        }
+        Ok(())
+    })?;
     Ok(DirectoryMergeSummary {
         symbol_files: inputs.symbols.len(),
         footprint_libraries: inputs.footprints.len(),
@@ -467,79 +478,4 @@ fn resolved_path(path: &Path) -> Result<PathBuf> {
             .file_name()
             .ok_or_else(|| AppError::Other("invalid output name".into()))?,
     ))
-}
-
-static STAGE_ID: AtomicU64 = AtomicU64::new(0);
-
-fn publish(parent: &Path, outputs: &[PathBuf], files: BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
-    fs::create_dir_all(parent)?;
-    let stage = loop {
-        let id = STAGE_ID.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".npnp-merge-{}-{id}", std::process::id()));
-        match fs::create_dir(&candidate) {
-            Ok(()) => break candidate,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    };
-    let prepared = (|| -> Result<()> {
-        for output in outputs {
-            if extension(output) != "kicad_sym" {
-                fs::create_dir(stage.join(name(output)?))?;
-            }
-        }
-        for (relative, data) in files {
-            let path = stage.join(relative);
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, data)?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = prepared {
-        fs::remove_dir_all(&stage).ok();
-        return Err(e);
-    }
-    let mut backups = Vec::new();
-    let mut installed = Vec::new();
-    let committed = (|| -> Result<()> {
-        for (index, output) in outputs.iter().enumerate() {
-            if output.exists() {
-                let backup = stage.join(format!("backup-{index}"));
-                fs::rename(output, &backup)?;
-                backups.push((output, backup));
-            }
-            fs::rename(stage.join(name(output)?), output)?;
-            installed.push(output);
-        }
-        Ok(())
-    })();
-    if let Err(error) = committed {
-        let mut rollback_errors = Vec::new();
-        for output in installed.into_iter().rev() {
-            if let Err(e) = fs::rename(output, stage.join(name(output)?)) {
-                rollback_errors.push(e.to_string());
-            }
-        }
-        for (output, backup) in backups.into_iter().rev() {
-            if let Err(e) = fs::rename(backup, output) {
-                rollback_errors.push(e.to_string());
-            }
-        }
-        if !rollback_errors.is_empty() {
-            return Err(AppError::Other(format!(
-                "{error}; rollback failed: {}. Recovery files: {}",
-                rollback_errors.join(", "),
-                stage.display()
-            )));
-        }
-        fs::remove_dir_all(&stage).ok();
-        return Err(error);
-    }
-    fs::remove_dir_all(&stage).map_err(|e| {
-        AppError::Other(format!(
-            "merge succeeded but could not remove staging directory {}: {e}",
-            stage.display()
-        ))
-    })?;
-    Ok(())
 }

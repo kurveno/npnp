@@ -10,8 +10,8 @@ use encoding_rs::WINDOWS_1252;
 use crate::error::Result;
 
 const LIBRARY_DATA_TEMPLATE: &str = include_str!("pcblib_library_data_template.txt");
-const NPNP_AUTHOR: &str = "ref42";
-const NPNP_PROJECT_URL: &str = "https://github.com/ref42/npnp";
+const SEEX_AUTHOR: &str = "kurveno";
+const SEEX_PROJECT_URL: &str = "https://github.com/kurveno/seex";
 
 pub const LAYER_TOP: u8 = 1;
 pub const LAYER_BOTTOM: u8 = 32;
@@ -62,7 +62,7 @@ pub struct PcbLibrary {
 impl Default for PcbLibrary {
     fn default() -> Self {
         Self {
-            unique_id: stable_alpha_id("NPNP-PCBLIB", "library"),
+            unique_id: stable_alpha_id("SEEX-PCBLIB", "library"),
             components: Vec::new(),
             models: Vec::new(),
         }
@@ -190,6 +190,18 @@ impl ModelData {
                 let _ = fs::remove_file(path);
                 Ok(Cow::Owned(bytes))
             }
+        }
+    }
+
+    /// The bytes, without retiring a scratch file.
+    ///
+    /// [`ModelData::read`] hands a scratch file over once; a caller that has to look at the
+    /// geometry and still embed the model afterwards (the model placement measures the outline)
+    /// needs it to survive.
+    pub(crate) fn peek(&self) -> Result<Cow<'_, [u8]>> {
+        match self {
+            ModelData::Bytes(bytes) => Ok(Cow::Borrowed(bytes)),
+            ModelData::Scratch(path) => Ok(Cow::Owned(fs::read(path)?)),
         }
     }
 
@@ -728,8 +740,8 @@ fn component_parameters_bytes(component: &PcbComponent) -> Vec<u8> {
     let mut params = Params::default();
     params.push("PATTERN", &component.name);
     params.push("HEIGHT", component.height_raw.to_string());
-    params.push("NPNP_AUTHOR", NPNP_AUTHOR);
-    params.push("NPNP_PROJECT_URL", NPNP_PROJECT_URL);
+    params.push("SEEX_AUTHOR", SEEX_AUTHOR);
+    params.push("SEEX_PROJECT_URL", SEEX_PROJECT_URL);
     if !component.description.trim().is_empty() {
         params.push("DESCRIPTION", &component.description);
     }
@@ -1149,6 +1161,7 @@ fn layer_name_to_byte(layer_name: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 fn zlib_store(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + (data.len() / 65_535 + 1) * 5 + 6);
     out.push(0x78);
@@ -1174,6 +1187,7 @@ fn zlib_store(data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 fn adler32(data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 65_521;
     let (mut a, mut b) = (1u32, 0u32);

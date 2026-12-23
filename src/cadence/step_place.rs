@@ -5,17 +5,99 @@
 //! rotation (`c_rotation`). EasyEDA centres the model's outline on `c_origin` and
 //! rests its bottom on the board, so the Allegro mapping is: rotate by `c_rotation`,
 //! then shift the rotated centre onto `c_origin` and the bottom onto `z`.
+//!
+//! The outline is the model's real extent: round bodies (capacitors, buzzers, LED
+//! domes, coax connectors) are bounded by circles and surfaces whose extremes are
+//! not vertices, so the outline comes from the tessellated surfaces, not from the
+//! vertex list. It is taken after the rotation, tilted models included.
 
-use crate::cadence::allegro::StepTransform;
-use crate::easyeda::{ComponentData, ModelPlacement};
-use crate::kicad::KiFootprint;
+use crate::easyeda::ModelPlacement;
 
 /// EasyEDA canvas unit (10 mil) in millimetres.
 const PX_MM: f64 = 0.254;
 
-/// Bounding box (min, max) of a STEP model's vertices, in the file's units (mm for
-/// EasyEDA models). Falls back to all points when the file has no vertex list.
+/// Rotation (degrees) and offset (mm) for Allegro's STEP mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StepTransform {
+    pub rotation: [f64; 3],
+    pub offset: [f64; 3],
+}
+
+impl StepTransform {
+    pub fn is_identity(&self) -> bool {
+        self.rotation
+            .iter()
+            .chain(self.offset.iter())
+            .all(|v| v.abs() < 1e-9)
+    }
+}
+
+/// Points that bound a STEP model, in the file's units (mm for EasyEDA models):
+/// its tessellated surfaces, or its vertices when it cannot be tessellated.
+pub fn model_points(data: &[u8]) -> Option<Vec<[f64; 3]>> {
+    if let Some(mesh) = crate::cadence::step_mesh::tessellate(data) {
+        if !mesh.positions.is_empty() {
+            return Some(
+                mesh.positions
+                    .iter()
+                    .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                    .collect(),
+            );
+        }
+    }
+    let (min, max) = vertex_bounds(data)?;
+    Some(
+        (0..8)
+            .map(|i| {
+                [
+                    if i & 1 == 0 { min[0] } else { max[0] },
+                    if i & 2 == 0 { min[1] } else { max[1] },
+                    if i & 4 == 0 { min[2] } else { max[2] },
+                ]
+            })
+            .collect(),
+    )
+}
+
+/// Bounding box (min, max) of a STEP model's real extent ([`model_points`]).
 pub fn step_bounds(data: &[u8]) -> Option<([f64; 3], [f64; 3])> {
+    bounds_of(&model_points(data)?, [0.0; 3])
+}
+
+/// `point` turned by `rotation` (degrees about x, then y, then z), the way
+/// Allegro and the preview apply a STEP mapping.
+pub fn rotate(point: [f64; 3], rotation: [f64; 3]) -> [f64; 3] {
+    let [rx, ry, rz] = rotation.map(f64::to_radians);
+    let [x, y, z] = point;
+    let (sx, cx) = rx.sin_cos();
+    let (sy, cy) = ry.sin_cos();
+    let (sz, cz) = rz.sin_cos();
+    let (y, z) = (y * cx - z * sx, y * sx + z * cx);
+    let (x, z) = (x * cy + z * sy, -x * sy + z * cy);
+    let (x, y) = (x * cz - y * sz, x * sz + y * cz);
+    [x, y, z]
+}
+
+/// Bounding box of `points` turned by `rotation`.
+pub fn bounds_of(points: &[[f64; 3]], rotation: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for &point in points {
+        let point = rotate(point, rotation);
+        for axis in 0..3 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    Some((min, max))
+}
+
+/// Bounding box of a STEP model's vertices. Falls back to all points when the
+/// file has no vertex list.
+fn vertex_bounds(data: &[u8]) -> Option<([f64; 3], [f64; 3])> {
     let text = String::from_utf8_lossy(data);
     let mut points: std::collections::HashMap<&str, [f64; 3]> = std::collections::HashMap::new();
     let mut vertices: Vec<&str> = Vec::new();
@@ -77,11 +159,12 @@ fn parse_point(args: &str) -> Option<[f64; 3]> {
 }
 
 /// Allegro STEP mapping for an EasyEDA model on the footprint whose origin is
-/// `package_origin` (EasyEDA canvas units).
+/// `package_origin` (EasyEDA canvas units). `points` bound the model
+/// ([`model_points`]).
 pub fn allegro_transform(
     placement: Option<&ModelPlacement>,
     package_origin: (f64, f64),
-    bounds: Option<([f64; 3], [f64; 3])>,
+    points: Option<&[[f64; 3]]>,
 ) -> StepTransform {
     let (target_x, target_y, bottom, rotation) = match placement {
         Some(p) => (
@@ -93,16 +176,13 @@ pub fn allegro_transform(
         ),
         None => (0.0, 0.0, 0.0, [0.0; 3]),
     };
-    let offset = match bounds {
-        // A model tilted about x or y: keep EasyEDA's numbers, the bounding box of
-        // the unrotated model says nothing useful about the result.
-        Some((min, max)) if rotation[0] == 0.0 && rotation[1] == 0.0 => {
+    // The turned model's outline: its centre goes onto c_origin, its bottom onto z.
+    let offset = match points.and_then(|points| bounds_of(points, rotation)) {
+        Some((min, max)) => {
             let (cx, cy) = ((min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0);
-            let (sin, cos) = rotation[2].to_radians().sin_cos();
-            let (rx, ry) = (cx * cos - cy * sin, cx * sin + cy * cos);
-            [target_x - rx, target_y - ry, bottom - min[2]]
+            [target_x - cx, target_y - cy, bottom - min[2]]
         }
-        _ => [target_x, target_y, bottom],
+        None => [target_x, target_y, bottom],
     };
     StepTransform {
         rotation,
@@ -131,116 +211,23 @@ fn round4(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
 
-/// Allegro mapping of EasyEDA's model on the exported footprint: EasyEDA's
-/// placement on its own footprint, turned and shifted with the footprint when it
-/// was redrawn as an IPC-7352 land pattern (`ipc`: turn in degrees and shift in mm,
-/// `ipc = R(turn) * easyeda + shift`). `data` is the model the export writes.
-pub fn model_on_footprint(
-    component: &ComponentData,
-    easyeda_footprint: &KiFootprint,
-    ipc: Option<(f64, (f64, f64))>,
-    data: Option<&[u8]>,
-    notes: &mut Vec<String>,
-) -> StepTransform {
-    let Some((turn, (sx, sy))) = ipc else {
-        return easyeda_model_transform(component, easyeda_footprint, data, notes);
-    };
-    // The calculated pattern is centred on the package, so the model's outline is
-    // centred on the origin; EasyEDA only decides how it is turned and its height.
-    // EasyEDA's notes about where it put the model do not apply here.
-    let mut easyeda_notes = Vec::new();
-    let transform = easyeda_model_transform(component, easyeda_footprint, data, &mut easyeda_notes);
-    if transform.rotation[0] == 0.0 && transform.rotation[1] == 0.0 {
-        if let Some((min, max)) = data.and_then(step_bounds) {
-            let rz = (transform.rotation[2] + turn).rem_euclid(360.0);
-            let (cx, cy) = ((min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0);
-            let (sin, cos) = rz.to_radians().sin_cos();
-            return StepTransform {
-                rotation: [0.0, 0.0, rz],
-                offset: [
-                    round4(-(cx * cos - cy * sin)) + 0.0,
-                    round4(-(cx * sin + cy * cos)) + 0.0,
-                    transform.offset[2],
-                ],
-            };
-        }
-    }
-    notes.extend(easyeda_notes);
-    if transform.rotation[0] != 0.0 || transform.rotation[1] != 0.0 {
-        notes.push("3D: EasyEDA tilts this model; check it in the 3D view".to_string());
-    }
-    let (sin, cos) = turn.to_radians().sin_cos();
-    let [ox, oy, oz] = transform.offset;
-    StepTransform {
-        rotation: [
-            transform.rotation[0],
-            transform.rotation[1],
-            (transform.rotation[2] + turn).rem_euclid(360.0),
-        ],
-        offset: [
-            round4(ox * cos - oy * sin + sx) + 0.0,
-            round4(ox * sin + oy * cos + sy) + 0.0,
-            oz,
-        ],
-    }
-}
-
-/// Allegro mapping for EasyEDA's own model on EasyEDA's footprint.
-fn easyeda_model_transform(
-    component: &ComponentData,
-    footprint: &KiFootprint,
-    data: Option<&[u8]>,
-    notes: &mut Vec<String>,
-) -> StepTransform {
-    let bounds = data.and_then(step_bounds);
-    if bounds.is_none() {
-        notes.push("3D: could not read the model outline; placed at the origin".to_string());
-    }
-    let package_origin = (component.package_bbox_x, component.package_bbox_y);
-    let mut placement = component.model_3d.as_ref().and_then(|m| m.placement);
-    // EasyEDA data sometimes places a model beside its pads. A two-pad part is
-    // symmetric about its pads, so centre it there; otherwise keep EasyEDA's
-    // placement and say so.
-    if let (Some(p), Some((x0, y0, x1, y1))) = (placement.as_mut(), pad_extent_mm(footprint)) {
-        let pads = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-        let centre = model_centre_mm(p, package_origin);
-        let off = ((centre.0 - pads.0).powi(2) + (centre.1 - pads.1).powi(2)).sqrt();
-        // Farther from the pads than the pads reach (plus a body's overhang): the
-        // placement is plainly wrong (seen 1.1 m off), so centre the model.
-        let reach = (x1 - x0).hypot(y1 - y0) / 2.0 + 3.0;
-        if off > reach || off > 0.25 && footprint.pads.len() == 2 {
-            p.origin_x = package_origin.0 + pads.0 / PX_MM;
-            p.origin_y = package_origin.1 - pads.1 / PX_MM;
-            notes.push(format!(
-                "3D: EasyEDA puts the model {off:.2} mm off its pads; centred it on the pads"
-            ));
-        } else if off > 0.25 && footprint.pads.len() > 2 {
-            notes.push(format!(
-                "3D: EasyEDA puts the model {off:.2} mm from the pad centre; check it in the 3D view"
-            ));
-        }
-    }
-    allegro_transform(placement.as_ref(), package_origin, bounds)
-}
-
-/// (min x, min y, max x, max y) of the pad centres in mm, Allegro axes (Y up).
-fn pad_extent_mm(footprint: &KiFootprint) -> Option<(f64, f64, f64, f64)> {
-    let mut extent: Option<(f64, f64, f64, f64)> = None;
-    for pad in &footprint.pads {
-        let (x, y) = (pad.pos_x * PX_MM, -pad.pos_y * PX_MM);
-        extent = Some(match extent {
-            None => (x, y, x, y),
-            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
-        });
-    }
-    extent
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const STEP: &str = "ISO-10303-21;\nDATA;\n#1=CARTESIAN_POINT('',(-1.01,-0.41,-0.71));\n#2=CARTESIAN_POINT('',(0.59,0.39,0.));\n#3=CARTESIAN_POINT('Axis',(50.,50.,50.));\n#4=VERTEX_POINT('',#1);\n#5=VERTEX_POINT('',#2);\nENDSEC;\n";
+
+    fn corners(min: [f64; 3], max: [f64; 3]) -> Vec<[f64; 3]> {
+        (0..8)
+            .map(|i| {
+                [
+                    if i & 1 == 0 { min[0] } else { max[0] },
+                    if i & 2 == 0 { min[1] } else { max[1] },
+                    if i & 4 == 0 { min[2] } else { max[2] },
+                ]
+            })
+            .collect()
+    }
 
     #[test]
     fn bounds_use_vertices_only() {
@@ -259,11 +246,8 @@ mod tests {
             z: 0.0,
             rotation: [0.0, 0.0, 180.0],
         };
-        let t = allegro_transform(
-            Some(&placement),
-            (4000.0, 3000.0),
-            step_bounds(STEP.as_bytes()),
-        );
+        let points = model_points(STEP.as_bytes()).unwrap();
+        let t = allegro_transform(Some(&placement), (4000.0, 3000.0), Some(&points));
         assert_eq!(t.rotation, [0.0, 0.0, 180.0]);
         assert_eq!(t.offset, [-0.21, -0.01, 0.71]);
     }
@@ -277,14 +261,38 @@ mod tests {
             z: 0.0,
             rotation: [0.0; 3],
         };
-        let bounds = Some(([-0.8, -0.4, -0.4], [0.8, 0.4, 0.4]));
-        let t = allegro_transform(Some(&placement), (4000.0, 3000.0), bounds);
+        let points = corners([-0.8, -0.4, -0.4], [0.8, 0.4, 0.4]);
+        let t = allegro_transform(Some(&placement), (4000.0, 3000.0), Some(&points));
         assert_eq!(t.offset, [-0.497, -0.127, 0.4]);
         assert_eq!(t.rotation, [0.0; 3]);
-        assert_eq!(
-            allegro_transform(None, (0.0, 0.0), None),
-            StepTransform::default()
-        );
+        assert!(!t.is_identity());
+        assert!(allegro_transform(None, (0.0, 0.0), None).is_identity());
+    }
+
+    #[test]
+    fn tilted_model_rests_on_the_board_centred_on_its_origin() {
+        // A TO-92 drawn lying down (leads along +y), stood up by EasyEDA's 90
+        // degree turn about x: its leads must end up below, the body above z.
+        let placement = ModelPlacement {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            z: 0.0,
+            rotation: [90.0, 0.0, 0.0],
+        };
+        let points = corners([-2.0, 0.0, -0.8], [2.0, 18.0, 0.8]);
+        let t = allegro_transform(Some(&placement), (0.0, 0.0), Some(&points));
+        let placed: Vec<[f64; 3]> = points
+            .iter()
+            .map(|&p| {
+                let q = rotate(p, t.rotation);
+                [q[0] + t.offset[0], q[1] + t.offset[1], q[2] + t.offset[2]]
+            })
+            .collect();
+        let (min, max) = bounds_of(&placed, [0.0; 3]).unwrap();
+        assert!(min[2].abs() < 1e-6, "bottom at {}", min[2]);
+        assert!(((min[0] + max[0]) / 2.0).abs() < 1e-6);
+        assert!(((min[1] + max[1]) / 2.0).abs() < 1e-6);
+        assert!(max[2] > 17.9);
     }
 
     #[test]

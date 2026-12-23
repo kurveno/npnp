@@ -449,10 +449,12 @@ impl SymbolImporter {
             start_angle,
             end_angle,
             stroke_width: 1.0,
+            points: None,
         })
     }
 
     fn parse_svg_arc(fields: &[&str]) -> Result<Vec<EeArc>> {
+        use crate::cli::KicadVersion;
         use crate::easyeda::svg_parser::{SvgCommand, parse_svg_path};
         use crate::kicad::converter::Converter;
 
@@ -462,7 +464,7 @@ impl SymbolImporter {
 
         let svg_path = fields[1];
         let commands = parse_svg_path(svg_path)?;
-        let conv = Converter::new();
+        let conv = Converter::new(KicadVersion::V6);
 
         let mut arcs = Vec::new();
         let mut current_pos = (0.0, 0.0);
@@ -490,6 +492,14 @@ impl SymbolImporter {
                         sweep,
                     ) {
                         let radius = (rx + ry) / 2.0;
+                        let points = conv.svg_arc_points(
+                            current_pos,
+                            (x, y),
+                            (rx, ry),
+                            angle,
+                            large_arc,
+                            sweep,
+                        );
                         arcs.push(EeArc {
                             x: cx,
                             y: cy,
@@ -497,6 +507,7 @@ impl SymbolImporter {
                             start_angle,
                             end_angle,
                             stroke_width: 1.0,
+                            points,
                         });
                     }
 
@@ -823,6 +834,13 @@ impl FootprintImporter {
             None
         };
 
+        // Field 14 holds the two end points of an oval drill, in canvas coordinates.
+        let hole_points = if fields.len() > 14 {
+            fields[14].to_string()
+        } else {
+            String::new()
+        };
+
         Ok(EePad {
             number,
             shape,
@@ -833,6 +851,7 @@ impl FootprintImporter {
             rotation,
             hole_radius,
             hole_length,
+            hole_points,
             points,
             layer_id,
         })

@@ -1,9 +1,10 @@
+use crate::cli::KicadVersion;
 use crate::error::Result;
 use crate::kicad::converter::Converter;
 use crate::kicad::symbol::*;
 
-#[derive(Debug, Default)]
 pub struct SymbolExporter {
+    version: KicadVersion,
     converter: Converter,
 }
 
@@ -17,14 +18,18 @@ fn has_flat_symbol_content(symbol: &KiSymbol) -> bool {
 }
 
 impl SymbolExporter {
-    pub fn new() -> Self {
+    pub fn new(version: KicadVersion) -> Self {
         Self {
-            converter: Converter::new(),
+            version,
+            converter: Converter::new(version),
         }
     }
 
     pub fn export(&self, symbol: &KiSymbol) -> Result<String> {
-        self.export_v6(symbol)
+        match self.version {
+            KicadVersion::V6 => self.export_v6(symbol),
+            KicadVersion::V5 => self.export_v5(symbol),
+        }
     }
 
     fn export_v6(&self, symbol: &KiSymbol) -> Result<String> {
@@ -251,7 +256,6 @@ impl SymbolExporter {
         (y_high, y_low)
     }
 
-    #[allow(dead_code)]
     fn export_v5(&self, symbol: &KiSymbol) -> Result<String> {
         let mut output = String::new();
         let geometry = self.geometry_for_v5(symbol);
@@ -370,17 +374,17 @@ impl SymbolExporter {
         let y1 = self.converter.px_to_mm(rect.y1);
         let x2 = self.converter.px_to_mm(rect.x2);
         let y2 = self.converter.px_to_mm(rect.y2);
-        let _width = self.converter.px_to_mm(rect.stroke_width);
+        let width = self.converter.px_to_mm(rect.stroke_width);
 
         let fill = if rect.fill {
-            "(fill (type color) (color 255 192 203 1))"
+            "(fill (type background))"
         } else {
             "(fill (type none))"
         };
 
         format!(
-            "      (rectangle\n        (start {:.2} {:.2})\n        (end {:.2} {:.2})\n        (stroke (width {}) (type default) (color 0 0 0 0))\n        {}\n      )\n",
-            x1, y1, x2, y2, 0, fill
+            "      (rectangle\n        (start {:.2} {:.2})\n        (end {:.2} {:.2})\n        (stroke (width {:.4}) (type default))\n        {}\n      )\n",
+            x1, y1, x2, y2, width, fill
         )
     }
 
@@ -401,12 +405,16 @@ impl SymbolExporter {
         let cy = self.converter.px_to_mm(circle.cy);
         let radius = self.converter.px_to_mm(circle.radius);
 
-        // Circles in symbols should always have fill type "none" to match Python output
-        let fill = "none";
+        let fill = if circle.fill {
+            "(fill (type background))"
+        } else {
+            "(fill (type none))"
+        };
+        let width = self.converter.px_to_mm(circle.stroke_width);
 
         format!(
-            "      (circle\n        (center {:.2} {:.2})\n        (radius {:.2})\n        (stroke (width {}) (type default) (color 0 0 0 0))\n        (fill (type {}))\n      )\n",
-            cx, cy, radius, 0, fill
+            "      (circle\n        (center {:.2} {:.2})\n        (radius {:.2})\n        (stroke (width {:.4}) (type default))\n        {}\n      )\n",
+            cx, cy, radius, width, fill
         )
     }
 
@@ -446,14 +454,18 @@ impl SymbolExporter {
         }
 
         let width = self.converter.px_to_mm(polyline.stroke_width);
-        let fill = if polyline.fill { "outline" } else { "none" };
+        let fill = if polyline.fill {
+            "(fill (type background))"
+        } else {
+            "(fill (type none))"
+        };
 
         output.push_str("      )\n");
         output.push_str(&format!(
             "      (stroke (width {:.4}) (type default))\n",
             width
         ));
-        output.push_str(&format!("      (fill (type {}))\n", fill));
+        output.push_str(&format!("      {}\n", fill));
         output.push_str("    )\n");
 
         output
@@ -501,10 +513,11 @@ impl SymbolExporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::KicadVersion;
 
     #[test]
     fn v6_exports_each_symbol_unit() {
-        let exporter = SymbolExporter::new();
+        let exporter = SymbolExporter::new(KicadVersion::V6);
         let symbol = KiSymbol {
             name: "MultiPart".to_string(),
             reference: "U".to_string(),
@@ -532,6 +545,56 @@ mod tests {
         assert!(output.contains("(name \"A1\""));
         assert!(output.contains("(name \"B1\""));
         assert_eq!(output.matches("(pin ").count(), 2);
+    }
+
+    #[test]
+    fn v6_preserves_stroke_width_and_fill_color_for_geometry() {
+        let exporter = SymbolExporter::new(KicadVersion::V6);
+        let symbol = KiSymbol {
+            name: "Geometry".to_string(),
+            reference: "U".to_string(),
+            value: "Geometry".to_string(),
+            description: String::new(),
+            footprint: String::new(),
+            datasheet: String::new(),
+            manufacturer: String::new(),
+            lcsc_id: String::new(),
+            jlc_id: String::new(),
+            units: Vec::new(),
+            pins: Vec::new(),
+            rectangles: vec![KiRectangle {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 10.0,
+                stroke_width: 2.0,
+                fill: true,
+            }],
+            circles: vec![KiCircle {
+                cx: 5.0,
+                cy: 5.0,
+                radius: 2.0,
+                stroke_width: 2.0,
+                fill: true,
+            }],
+            arcs: Vec::new(),
+            polylines: vec![KiPolyline {
+                points: vec![(0.0, 0.0), (10.0, 10.0)],
+                stroke_width: 2.0,
+                fill: true,
+            }],
+            texts: Vec::new(),
+        };
+
+        let output = exporter.export(&symbol).unwrap();
+        assert!(
+            output
+                .matches("(stroke (width 0.5080) (type default))")
+                .count()
+                >= 3
+        );
+        assert!(output.matches("(fill (type background))").count() >= 3);
+        assert!(!output.contains("(color 1 2 3"));
     }
 
     fn unit_with_pin(name: &str, number: &str) -> KiSymbolUnit {

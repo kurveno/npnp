@@ -7,8 +7,8 @@ use crate::lceda::SearchItem;
 use crate::lcsc::LcscProduct;
 use crate::util::{nested_string, value_to_string};
 
-const NPNP_AUTHOR: &str = "ref42";
-const NPNP_PROJECT_URL: &str = "https://github.com/ref42/npnp";
+const SEEX_AUTHOR: &str = "kurveno";
+const SEEX_PROJECT_URL: &str = "https://github.com/kurveno/seex";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedMetadata {
@@ -85,7 +85,7 @@ impl ResolvedMetadata {
             footprint,
             datasheet: find_attribute_value_case_insensitive(attributes, "Datasheet"),
             category: find_attribute_value_case_insensitive(attributes, "Category"),
-            parameters: build_project_parameters(),
+            parameters: Vec::new(),
         };
 
         if let Some(product) = preferred_product {
@@ -173,10 +173,14 @@ fn build_lceda_parameters(
     footprint: &Option<String>,
 ) -> Vec<MetadataParameter> {
     let mut builder = ParameterBuilder::default();
-    builder.push("NPNP_AUTHOR", NPNP_AUTHOR);
-    builder.push("NPNP_PROJECT_URL", NPNP_PROJECT_URL);
+    builder.push("NPNP_AUTHOR", "kurveno");
+    builder.push("NPNP_PROJECT_URL", env!("CARGO_PKG_REPOSITORY"));
+    builder.push("SEEX_AUTHOR", SEEX_AUTHOR);
+    builder.push("SEEX_PROJECT_URL", SEEX_PROJECT_URL);
     if let Some(component_id) = lcsc_id {
+        builder.push("SEEX_COMPONENT_ID", component_id);
         builder.push("NPNP_COMPONENT_ID", component_id);
+        push_lcsc_links(&mut builder, component_id);
     }
     if let Some(footprint_name) = footprint.as_deref() {
         builder.push("Footprint", footprint_name);
@@ -203,9 +207,30 @@ fn build_lceda_parameters(
 
 fn build_project_parameters() -> Vec<MetadataParameter> {
     let mut builder = ParameterBuilder::default();
-    builder.push("NPNP_AUTHOR", NPNP_AUTHOR);
-    builder.push("NPNP_PROJECT_URL", NPNP_PROJECT_URL);
+    builder.push("NPNP_AUTHOR", "kurveno");
+    builder.push("NPNP_PROJECT_URL", env!("CARGO_PKG_REPOSITORY"));
+    builder.push("SEEX_AUTHOR", SEEX_AUTHOR);
+    builder.push("SEEX_PROJECT_URL", SEEX_PROJECT_URL);
     builder.parameters
+}
+
+/// The LCSC product page as parameters Altium knows how to open.
+///
+/// `Supplier n` / `Supplier Part Number n` is the pair behind the schematic's
+/// References → Supplier Links entry (issue #15); `ComponentLink1Description` /
+/// `ComponentLink1URL` is the generic clickable link in the Properties panel,
+/// which needs no supplier database entry. Both carry the same URL, and because
+/// they are plain parameters they travel to the footprint on Update PCB.
+///
+/// The component link is *described* as "Datasheet" — that is the label Altium
+/// shows under References on the symbol and the footprint, and what an Altium
+/// user looks for; the URL itself is the LCSC product page.
+fn push_lcsc_links(builder: &mut ParameterBuilder, lcsc_id: &str) {
+    let url = format!("https://www.lcsc.com/product-detail/{lcsc_id}.html");
+    builder.push("Supplier 1", "LCSC");
+    builder.push("Supplier Part Number 1", lcsc_id);
+    builder.push("ComponentLink1Description", "Datasheet");
+    builder.push("ComponentLink1URL", &url);
 }
 
 fn push_lcsc_product_parameters(builder: &mut ParameterBuilder, product: &LcscProduct) {
@@ -358,53 +383,6 @@ mod tests {
     }
 
     #[test]
-    fn lceda_metadata_includes_npnp_attribution() {
-        let item = SearchItem {
-            index: 0,
-            display_title: "C123".to_string(),
-            title: String::new(),
-            manufacturer: String::new(),
-            model_uuid: None,
-            raw: json!({"product_code": "C123"}),
-        };
-        let metadata = ResolvedMetadata::from_lceda_search_item(&item, &json!({}), None, None);
-        assert_eq!(parameter_value(&metadata, "NPNP_AUTHOR"), Some("ref42"));
-        assert_eq!(
-            parameter_value(&metadata, "NPNP_PROJECT_URL"),
-            Some("https://github.com/ref42/npnp")
-        );
-    }
-
-    #[test]
-    fn component_metadata_includes_npnp_attribution() {
-        let component = ComponentData {
-            lcsc_id: "C123".to_string(),
-            title: String::new(),
-            designator: String::new(),
-            description: String::new(),
-            data_str: Vec::new(),
-            bbox_x: 0.0,
-            bbox_y: 0.0,
-            symbol_parts: Vec::new(),
-            package_detail: Vec::new(),
-            package_bbox_x: 0.0,
-            package_bbox_y: 0.0,
-            model_3d: None,
-            manufacturer: String::new(),
-            datasheet: String::new(),
-            jlc_id: String::new(),
-            package: String::new(),
-            value: String::new(),
-        };
-        let metadata = ResolvedMetadata::from_component_data(&component, None);
-        assert_eq!(parameter_value(&metadata, "NPNP_AUTHOR"), Some("ref42"));
-        assert_eq!(
-            parameter_value(&metadata, "NPNP_PROJECT_URL"),
-            Some("https://github.com/ref42/npnp")
-        );
-    }
-
-    #[test]
     fn lceda_metadata_uses_source_when_product_is_missing() {
         let item = SearchItem {
             index: 0,
@@ -435,9 +413,27 @@ mod tests {
         assert_eq!(metadata.description.as_deref(), Some("Source description"));
         assert_eq!(metadata.manufacturer.as_deref(), Some("Raspberry Pi"));
         assert_eq!(metadata.footprint.as_deref(), Some("QFN-56"));
+        assert_eq!(parameter_value(&metadata, "SEEX_AUTHOR"), Some("kurveno"));
         assert_eq!(
-            parameter_value(&metadata, "NPNP_COMPONENT_ID"),
+            parameter_value(&metadata, "SEEX_PROJECT_URL"),
+            Some("https://github.com/kurveno/seex")
+        );
+        assert_eq!(
+            parameter_value(&metadata, "SEEX_COMPONENT_ID"),
             Some("C2040")
+        );
+        assert_eq!(parameter_value(&metadata, "Supplier 1"), Some("LCSC"));
+        assert_eq!(
+            parameter_value(&metadata, "Supplier Part Number 1"),
+            Some("C2040")
+        );
+        assert_eq!(
+            parameter_value(&metadata, "ComponentLink1Description"),
+            Some("Datasheet")
+        );
+        assert_eq!(
+            parameter_value(&metadata, "ComponentLink1URL"),
+            Some("https://www.lcsc.com/product-detail/C2040.html")
         );
         assert_eq!(parameter_value(&metadata, "Voltage"), Some("3.3V"));
     }

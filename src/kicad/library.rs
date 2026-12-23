@@ -258,7 +258,20 @@ impl LibraryManager {
     fn add_component_internal(&self, lib_path: &Path, component_data: &str) -> Result<()> {
         let mut content = if lib_path.exists() {
             let existing = fs::read_to_string(lib_path).map_err(KicadError::Io)?;
-            existing.trim_end().trim_end_matches(')').to_string()
+            let trimmed = existing.trim_end();
+            if component_data.contains("(symbol") {
+                trimmed
+                    .strip_suffix(')')
+                    .ok_or_else(|| {
+                        KicadError::SymbolExport(format!(
+                            "Missing closing parenthesis in {}",
+                            lib_path.display()
+                        ))
+                    })?
+                    .to_owned()
+            } else {
+                trimmed.to_owned()
+            }
         } else {
             if component_data.contains("(symbol") {
                 String::from("(kicad_symbol_lib\n  (version 20211014)\n  (generator npnp)")
@@ -360,36 +373,7 @@ impl LibraryManager {
         // Lock to prevent concurrent writes to the same symbol library file
         let _lock = SYMBOL_WRITE_LOCK.lock().unwrap();
 
-        let mut content = if lib_path.exists() {
-            // Read existing file and remove the closing parenthesis
-            let existing = fs::read_to_string(lib_path).map_err(KicadError::Io)?;
-            // Remove trailing ')' and whitespace
-            existing.trim_end().trim_end_matches(')').to_string()
-        } else {
-            // Create new library file with header (v6 format with proper formatting)
-            if component_data.contains("(symbol") {
-                // v6 format - match Python's formatting exactly
-                String::from("(kicad_symbol_lib\n  (version 20211014)\n  (generator npnp)")
-            } else {
-                // v5 format
-                String::from("EESchema-LIBRARY Version 2.4\n#encoding utf-8")
-            }
-        };
-
-        // Append component
-        content.push('\n');
-        content.push_str(component_data);
-
-        // Add closing parenthesis for v6 format
-        if component_data.contains("(symbol") {
-            content.push('\n');
-            content.push(')');
-        }
-        content.push('\n');
-
-        fs::write(lib_path, content).map_err(KicadError::Io)?;
-
-        Ok(())
+        self.add_component_internal(lib_path, component_data)
     }
 
     /// Update an existing component in the library file
@@ -503,17 +487,17 @@ impl LibraryManager {
         Ok((footprint_path, FileWriteStatus::Written))
     }
 
-    /// Write only STEP model, placed on the board plane.
+    /// Write only STEP model, as EasyEDA authored it.
     ///
-    /// LCEDA does not always author a model resting on the board, so its geometry is moved there
-    /// before it is written (see `crate::step_model`).
+    /// The model is not moved: where it sits on the footprint is EasyEDA's recorded placement, and
+    /// the footprint carries it in the model block (see `crate::model_placement`), the same way the
+    /// Cadence export hands Allegro the transform.
     pub fn write_step_model(&self, model_name: &str, step_data: &[u8]) -> Result<PathBuf> {
         let step_path = self.get_step_path(model_name);
-        let step_data = crate::step_model::place_step_on_board(step_data);
 
-        Self::atomic_write(&step_path, &step_data, 256 * 1024).map_err(KicadError::Io)?;
+        Self::atomic_write(&step_path, step_data, 256 * 1024).map_err(KicadError::Io)?;
 
-        log::info!("Wrote STEP model: {}", display_path(&step_path));
+        log::info!("Wrote STEP model: {}", step_path.display());
         Ok(step_path)
     }
 
@@ -718,31 +702,21 @@ mod tests {
     }
 
     #[test]
-    fn writes_step_models_resting_on_the_board_plane() {
+    fn writes_step_models_as_easyeda_authored_them() {
         let root = temp_dir("step-placement");
         let manager = LibraryManager::new(&root);
         manager.create_directories().unwrap();
 
-        // A model centred on Z, like C2904739 (SOP-16), whose geometry sinks into the board when it
-        // reaches the footprint untouched.
-        let mut step = String::from(
-            "ISO-10303-21;\nDATA;\n#900 = CARTESIAN_POINT ( 'NONE',  ( 0.0, 0.0, 1.2 ) ) ;\n",
-        );
-        for index in 0..40 {
-            step.push_str(&format!(
-                "#{index} = CARTESIAN_POINT ( 'NONE',  ( 0.0, 0.0, -0.83 ) ) ;\n"
-            ));
-        }
-        step.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+        // The geometry is not moved any more: EasyEDA's placement goes into the footprint's model
+        // block (see `crate::model_placement`), so the file has to keep the authored coordinates.
+        let step = "ISO-10303-21;\nDATA;\n#900 = CARTESIAN_POINT ( 'NONE',  ( 0.0, 0.0, -0.83 ) ) ;\nENDSEC;\nEND-ISO-10303-21;\n";
 
         let path = manager
             .write_step_model("SOP-16_C2904739", step.as_bytes())
             .unwrap();
         let written = fs::read_to_string(&path).unwrap();
 
-        assert!(!written.contains("-0.83"));
-        assert!(written.contains("0.000000000"));
-        assert!(written.contains("2.030000000"));
+        assert_eq!(written, step);
 
         let _ = fs::remove_dir_all(root);
     }

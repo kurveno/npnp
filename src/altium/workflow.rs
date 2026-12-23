@@ -17,6 +17,7 @@ use crate::error::{AppError, Result};
 use crate::lceda::{LcedaClient, SearchItem};
 use crate::lcsc::{LcscClient, LcscProduct};
 use crate::metadata::ResolvedMetadata;
+use crate::step_model::ModelCleanup;
 use crate::util::{nested_string, sanitize_filename, split_obj_and_mtl};
 
 #[derive(Debug, Serialize)]
@@ -38,7 +39,7 @@ pub async fn download_step(
     item: &SearchItem,
     out_dir: &Path,
     force: bool,
-    models: &crate::step_model::ModelCleanup,
+    models: &ModelCleanup,
 ) -> Result<PathBuf> {
     fs::create_dir_all(out_dir)?;
     let out_file = out_dir.join(item.choose_step_filename());
@@ -48,12 +49,12 @@ pub async fn download_step(
 
     let model_uuid = client.get_model_uuid(item).await?;
     let content = client.download_step_bytes(&model_uuid).await?;
+    let label = item
+        .lcsc_id()
+        .unwrap_or_else(|| item.display_name().to_string());
+    let content = models.clean(&label, &content);
     // The STEP is stored in LCEDA's own frame, which does not always rest on the board plane.
-    let cleaned = models.clean(&item.lcsc_id().unwrap_or_default().to_string(), &content);
-    fs::write(
-        &out_file,
-        crate::step_model::place_step_on_board(cleaned.as_ref()),
-    )?;
+    fs::write(&out_file, &content)?;
     Ok(out_file)
 }
 
@@ -189,7 +190,7 @@ pub(crate) async fn load_placed_step_for_pcblib(
     client: &LcedaClient,
     item: &SearchItem,
     model_candidates: &[String],
-    models: &crate::step_model::ModelCleanup,
+    models: &ModelCleanup,
 ) -> Option<ModelData> {
     let mut candidates = model_candidates.to_vec();
     if item.model_uuid.is_some() {
@@ -229,15 +230,20 @@ pub(crate) async fn load_placed_step_for_pcblib(
             }
         };
         let _ = fs::remove_file(&downloaded);
+        let label = item
+            .lcsc_id()
+            .unwrap_or_else(|| item.display_name().to_string());
+        let bytes = models.clean(&label, &bytes);
 
+        // The model is embedded as EasyEDA authored it: the body's model record carries the
+        // placement (see `crate::model_placement`).
         let placed = scratch_step_path();
-        let label = item.lcsc_id().unwrap_or_default().to_string();
-        let cleaned = models.clean(&label, &bytes);
         let written = fs::File::create(&placed)
             .map(BufWriter::new)
             .ok()
             .and_then(|mut writer| {
-                crate::step_model::write_placed_step(cleaned.as_ref(), &mut writer)
+                writer
+                    .write_all(&bytes)
                     .ok()
                     .and_then(|_| writer.flush().ok())
             });
@@ -258,7 +264,7 @@ pub(crate) async fn build_pcblib_library_from_detail(
     item: &SearchItem,
     footprint_data: &Value,
     component_name: &str,
-    models: &crate::step_model::ModelCleanup,
+    models: &ModelCleanup,
 ) -> Result<PcbLibrary> {
     let candidates = step_model_candidates(item, footprint_data);
     let step_data = load_placed_step_for_pcblib(client, item, &candidates, models).await;
@@ -315,7 +321,7 @@ pub async fn build_pcblib_library_for_item(
     client: &LcedaClient,
     item: &SearchItem,
     footprint_name: &str,
-    models: &crate::step_model::ModelCleanup,
+    models: &ModelCleanup,
 ) -> Result<PcbLibrary> {
     let footprint_uuid = item
         .footprint_uuid()
@@ -368,7 +374,7 @@ pub async fn export_pcblib(
     item: &SearchItem,
     out_dir: &Path,
     force: bool,
-    models: &crate::step_model::ModelCleanup,
+    models: &ModelCleanup,
 ) -> Result<PathBuf> {
     fs::create_dir_all(out_dir)?;
     let footprint_uuid = item
@@ -457,7 +463,6 @@ pub async fn export_bundle(
     item: &SearchItem,
     out_dir: &Path,
     force: bool,
-    models: &crate::step_model::ModelCleanup,
 ) -> Result<BTreeMap<String, PathBuf>> {
     fs::create_dir_all(out_dir)?;
 
@@ -472,11 +477,7 @@ pub async fn export_bundle(
         let path = out_dir.join(item.choose_step_filename());
         if force || !path.exists() {
             let content = client.download_step_bytes(&model_uuid).await?;
-            let cleaned = models.clean(&item.lcsc_id().unwrap_or_default().to_string(), &content);
-            fs::write(
-                &path,
-                crate::step_model::place_step_on_board(cleaned.as_ref()),
-            )?;
+            fs::write(&path, crate::step_model::place_step_on_board(&content))?;
         }
         step_file = Some(path.clone());
         exported.insert("step".to_string(), path);
@@ -648,6 +649,40 @@ mod tests {
         assert_eq!(
             resolved_footprint_name(&item, &payload),
             "UFQFPN-20_L3.0-W3.0-P0.50-TL"
+        );
+    }
+
+    #[test]
+    fn schlib_metadata_carries_the_lcsc_links() {
+        let item = SearchItem {
+            index: 0,
+            display_title: "RP2040".to_string(),
+            title: String::new(),
+            manufacturer: "Raspberry Pi".to_string(),
+            model_uuid: None,
+            raw: json!({
+                "product_code": "C2040",
+                "attributes": {
+                    "Manufacturer Part": "RP2040"
+                }
+            }),
+        };
+
+        let metadata = build_schlib_metadata(&item, &json!({}), None, None, None);
+        let value = |name: &str| {
+            metadata
+                .parameters
+                .iter()
+                .find(|parameter| parameter.name == name)
+                .map(|parameter| parameter.value.as_str())
+        };
+
+        assert_eq!(value("Supplier 1"), Some("LCSC"));
+        assert_eq!(value("Supplier Part Number 1"), Some("C2040"));
+        assert_eq!(value("ComponentLink1Description"), Some("Datasheet"));
+        assert_eq!(
+            value("ComponentLink1URL"),
+            Some("https://www.lcsc.com/product-detail/C2040.html")
         );
     }
 }

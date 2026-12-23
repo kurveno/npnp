@@ -1,12 +1,11 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use indicatif::{ProgressBar, ProgressStyle};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -16,11 +15,15 @@ use crate::kicad::{
     KicadExportOptions, KicadLibraryOptions, LibraryManager, ModelExportStatus, ModelStageStatus,
     convert_3d_model, convert_footprint, convert_symbol,
 };
+use crate::lceda::LcedaClient;
 use crate::lcsc::LcscClient;
 use crate::metadata::ResolvedMetadata;
+use crate::progress::ExportProgressCallback;
+use crate::util::nested_string;
 
-/// A component that has not answered within this is failed and skipped, so one
-/// stuck part cannot hold the whole batch.
+/// How long one component may take before the batch gives up on it. It covers
+/// the fetch, both conversions and the model download, so it is generous; it is
+/// the difference between one slow part and a batch that never ends.
 const COMPONENT_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone)]
@@ -29,11 +32,9 @@ pub struct KicadSingleOptions {
     pub library: KicadLibraryOptions,
     pub export: KicadExportOptions,
     pub english_metadata: bool,
-    /// What happens to the downloaded 3D model before it is written.
-    pub models: std::sync::Arc<crate::step_model::ModelCleanup>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KicadBatchOptions {
     pub ids: Vec<String>,
     pub library: KicadLibraryOptions,
@@ -42,11 +43,10 @@ pub struct KicadBatchOptions {
     pub parallel: usize,
     pub continue_on_error: bool,
     /// Add to the library that is already in the output directory. Without it
-    /// the export owns the library and refuses to write into one that is there,
-    /// which is what Altium's append flag means as well.
+    /// the export owns the library and refuses to write into one that is
+    /// there, which is what Altium's append flag means as well.
     pub append: bool,
-    /// What happens to downloaded 3D models before they are written (logo removal).
-    pub models: Arc<crate::step_model::ModelCleanup>,
+    pub progress: Option<ExportProgressCallback>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,10 +116,10 @@ pub async fn export_kicad_single(options: KicadSingleOptions) -> Result<KicadBat
         english_metadata: options.english_metadata,
         parallel: 1,
         continue_on_error: false,
-        // One component named one library: it is written into whatever is there,
-        // which is how the CLI's --symbol-lib/--footprint-lib work.
+        // One component named one library: it is written into whatever is
+        // there, which is how the CLI's --symbol-lib/--footprint-lib work.
         append: true,
-        models: options.models,
+        progress: None,
     };
     export_kicad_batch(batch_options).await
 }
@@ -128,6 +128,7 @@ pub async fn export_kicad_batch(options: KicadBatchOptions) -> Result<KicadBatch
     validate_batch_options(&options)?;
 
     let api = Arc::new(EasyedaApi::new());
+    let lceda = Arc::new(LcedaClient::new());
     let lcsc_client = options.english_metadata.then(LcscClient::new).map(Arc::new);
     let manager = Arc::new(LibraryManager::from_options(&options.library)?);
     reject_existing_library(&options, &manager)?;
@@ -159,111 +160,75 @@ pub async fn export_kicad_batch(options: KicadBatchOptions) -> Result<KicadBatch
         timings: KicadStageTimings::default(),
         models: KicadModelSummary::default(),
     };
+
+    if let Some(progress) = &options.progress {
+        // The words come from `crate::progress`, the same ones the Altium batch
+        // uses: the two targets report a run the same way.
+        progress(
+            skipped,
+            summary.total,
+            &crate::progress::starting(ids.len()),
+        );
+    }
+
     if ids.is_empty() {
         return Ok(summary);
     }
 
     let parallel = options.parallel.max(1).min(ids.len().max(1));
-    let progress = ProgressBar::new(ids.len() as u64);
-    progress.set_style(
-        ProgressStyle::with_template("{spinner:.green} [{bar:24.cyan/blue}] {pos}/{len} | {msg}")
-            .expect("valid KiCad progress template")
-            .progress_chars("##-"),
-    );
-
-    // A part that is waiting on a slow or throttled store can sit for minutes,
-    // and a bar that only moves when something finishes reads as a hang. So the
-    // bar is fed from outside the tasks: the ids being fetched right now, the
-    // tally so far, and the elapsed time. This is the same thing seex shows as
-    // "Fetching C1234".
-    let in_flight: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
-    let succeeded = Arc::new(AtomicUsize::new(0));
-    let failed_count = Arc::new(AtomicUsize::new(0));
-    let already_skipped = summary.skipped;
-    let ticker = {
-        let progress = progress.clone();
-        let in_flight = Arc::clone(&in_flight);
-        let succeeded = Arc::clone(&succeeded);
-        let failed_count = Arc::clone(&failed_count);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(500));
-            // Redrawing only when the line changes keeps a slow part from
-            // scrolling the terminal once a second; the spinner is what shows
-            // that the run is alive.
-            let mut last = String::new();
-            loop {
-                tick.tick().await;
-                let (first, count) = {
-                    let guard = match in_flight.lock() {
-                        Ok(guard) => guard,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    (guard.iter().next().cloned(), guard.len())
-                };
-                let fetching = match (first, count) {
-                    (None, _) => "waiting for the store".to_string(),
-                    (Some(id), 1) => format!("fetching {id}"),
-                    (Some(id), n) => format!("fetching {id} +{}", n - 1),
-                };
-                let message = format!(
-                    "ok:{} skip:{} fail:{} | {fetching}",
-                    succeeded.load(Ordering::Relaxed),
-                    already_skipped,
-                    failed_count.load(Ordering::Relaxed),
-                );
-                if message != last {
-                    progress.set_message(message.clone());
-                    last = message;
-                }
-            }
-        })
-    };
     let semaphore = Arc::new(Semaphore::new(parallel));
+    let done = Arc::new(AtomicUsize::new(skipped));
     let mut join_set = JoinSet::new();
-    let models = Arc::clone(&options.models);
 
     for id in ids {
         let api = api.clone();
+        let lceda = lceda.clone();
         let lcsc_client = lcsc_client.clone();
         let manager = manager.clone();
         let model_status = model_status.clone();
         let export_options = export_options.clone();
         let semaphore = semaphore.clone();
-        let in_flight = Arc::clone(&in_flight);
-        let models = Arc::clone(&models);
+        let progress = options.progress.clone();
+        let done = Arc::clone(&done);
+        let total = summary.total;
         join_set.spawn(async move {
             let _permit = semaphore
                 .acquire_owned()
                 .await
                 .expect("KiCad batch semaphore should remain open");
-            if let Ok(mut guard) = in_flight.lock() {
-                guard.insert(id.clone());
+            // Say which part is being fetched before it is fetched: a batch that
+            // is waiting on a slow or blocked upstream otherwise sits on the
+            // same line for minutes and reads as a hang.
+            if let Some(progress) = &progress {
+                progress(
+                    done.load(Ordering::Relaxed),
+                    total,
+                    &crate::progress::fetching(&id),
+                );
             }
             let result = match tokio::time::timeout(
                 COMPONENT_TIMEOUT,
                 export_one_kicad_component(
                     &api,
+                    &lceda,
                     lcsc_client.as_deref(),
                     &manager,
                     &export_options,
                     &model_status,
                     &id,
-                    &models,
                 ),
             )
             .await
             {
                 Ok(result) => result,
-                // One stuck part must not hold the whole batch: it fails, and the
-                // run carries on with the rest.
+                // One stuck part must not hold the whole batch: it fails, and
+                // the run carries on with the rest.
                 Err(_) => Err(AppError::Other(format!(
-                    "gave up after {}s",
+                    "{id}: gave up after {}s",
                     COMPONENT_TIMEOUT.as_secs()
                 ))),
             };
-            if let Ok(mut guard) = in_flight.lock() {
-                guard.remove(&id);
-            }
+            done.fetch_add(1, Ordering::Relaxed);
             (id, result)
         });
     }
@@ -273,28 +238,35 @@ pub async fn export_kicad_batch(options: KicadBatchOptions) -> Result<KicadBatch
         match joined {
             Ok((id, Ok(exported))) => {
                 append_checkpoint(&checkpoint_path, &id)?;
-                succeeded.fetch_add(1, Ordering::Relaxed);
                 summary.success += 1;
                 summary.timings.add(exported.timings);
                 summary.models.record(exported.model);
-                progress.inc(1);
+                if let Some(progress) = &options.progress {
+                    progress(
+                        summary.success + summary.failed + summary.skipped,
+                        summary.total,
+                        &crate::progress::exported(&id, Some(&exported.component_name)),
+                    );
+                }
             }
             Ok((id, Err(err))) => {
-                failed_count.fetch_add(1, Ordering::Relaxed);
                 summary.failed += 1;
                 summary.failed_ids.push(id.clone());
                 summary.failure_details.push(format!("{id}: {err}"));
-                progress.inc(1);
                 if first_error.is_none() {
                     first_error = Some(err);
                 }
+                if let Some(progress) = &options.progress {
+                    progress(
+                        summary.success + summary.failed + summary.skipped,
+                        summary.total,
+                        &crate::progress::failed(&id),
+                    );
+                }
             }
             Err(err) => {
-                failed_count.fetch_add(1, Ordering::Relaxed);
                 summary.failed += 1;
-                progress.inc(1);
                 let batch_err = AppError::Other(format!("KiCad batch task join failed: {err}"));
-                summary.failure_details.push(batch_err.to_string());
                 if first_error.is_none() {
                     first_error = Some(batch_err);
                 }
@@ -302,16 +274,28 @@ pub async fn export_kicad_batch(options: KicadBatchOptions) -> Result<KicadBatch
         }
     }
 
-    ticker.abort();
-    progress.finish_and_clear();
+    // A batch that stops early still has to name every component it gave up on:
+    // the first error alone would leave the failed-ids panel showing one id of
+    // many.
+    let stopped_with = |summary: &KicadBatchSummary, first_error: Option<AppError>| {
+        let reason = first_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "KiCad export failed".to_string());
+        if summary.failed_ids.is_empty() {
+            AppError::Other(reason)
+        } else {
+            AppError::Other(format!(
+                "{reason}. Failed IDs: {}",
+                summary.failed_ids.join(", ")
+            ))
+        }
+    };
 
     if summary.failed > 0 && !options.continue_on_error {
-        return Err(first_error.unwrap_or_else(|| AppError::Other("KiCad export failed".into())));
+        return Err(stopped_with(&summary, first_error));
     }
     if summary.success == 0 && summary.skipped == 0 {
-        return Err(first_error.unwrap_or_else(|| {
-            AppError::Other("no KiCad components exported successfully".to_string())
-        }));
+        return Err(stopped_with(&summary, first_error));
     }
 
     Ok(summary)
@@ -373,66 +357,6 @@ fn pending_ids(ids: Vec<String>, completed: &HashSet<String>) -> (Vec<String>, u
     (pending, skipped)
 }
 
-/// Refuses to write into a library that is already there unless the caller asked
-/// to append, the same rule — and for the same reason — as the Altium export
-/// refusing an existing merged library.
-///
-/// The writers themselves add what is missing to an existing library and leave
-/// the rest alone, which *is* the append behaviour, so without this check the
-/// flag would mean nothing on this path: exporting into a directory that already
-/// holds a library would quietly merge the two.
-fn reject_existing_library(options: &KicadBatchOptions, manager: &LibraryManager) -> Result<()> {
-    // `--force` is already the caller saying "write into what is there", and
-    // `--append` says the same for a library it means to add to. Rejecting the
-    // library in either case would leave no way to finish a run that was
-    // interrupted half way.
-    if options.append || options.export.force {
-        return Ok(());
-    }
-
-    let full = options.export.full;
-    let mut existing = Vec::new();
-    if options.export.symbol || full {
-        let path = manager.get_symbol_lib_path();
-        if path.exists() {
-            existing.push(path.display().to_string());
-        }
-    }
-    if options.export.footprint || full {
-        let dir = manager.footprint_lib_dir();
-        if holds_extension(dir, "kicad_mod") {
-            existing.push(dir.display().to_string());
-        }
-    }
-    if options.export.model_3d || full {
-        let dir = manager.model_lib_dir();
-        if holds_extension(dir, "step") {
-            existing.push(dir.display().to_string());
-        }
-    }
-
-    if existing.is_empty() {
-        return Ok(());
-    }
-    Err(AppError::Other(format!(
-        "KiCad library already exists: {}. Pass --append to add components to it, --force to write into it, or choose another library name.",
-        existing.join(", ")
-    )))
-}
-
-/// Whether a directory holds at least one file with this extension, which is what
-/// makes it an existing library rather than an empty directory the export may as
-/// well fill.
-fn holds_extension(dir: &Path, extension: &str) -> bool {
-    fs::read_dir(dir)
-        .map(|entries| {
-            entries.flatten().any(|entry| {
-                entry.path().extension().and_then(|value| value.to_str()) == Some(extension)
-            })
-        })
-        .unwrap_or(false)
-}
-
 fn load_checkpoint(path: &Path) -> Result<HashSet<String>> {
     match fs::read_to_string(path) {
         Ok(content) => Ok(content
@@ -460,12 +384,12 @@ fn normalize_checkpoint_id(id: &str) -> String {
 
 async fn export_one_kicad_component(
     api: &EasyedaApi,
+    lceda: &LcedaClient,
     lcsc_client: Option<&LcscClient>,
     manager: &LibraryManager,
     options: &KicadExportOptions,
     model_status: &ModelStageStatus,
     lcsc_id: &str,
-    models: &crate::step_model::ModelCleanup,
 ) -> Result<KicadExportedComponent> {
     validate_lcsc_id(lcsc_id)?;
     let mut timings = KicadStageTimings::default();
@@ -483,14 +407,21 @@ async fn export_one_kicad_component(
         convert_symbol(options, &component_data, manager, lcsc_id)?;
         timings.symbol = started.elapsed();
     }
-    if options.targets_footprint() {
-        let started = Instant::now();
-        convert_footprint(options, &component_data, manager, lcsc_id)?;
-        timings.footprint = started.elapsed();
-    }
+    // The model is written first: its outline decides where EasyEDA's recorded centre sits
+    // inside the model, and the footprint's model block carries that placement.
+    // The model is fitted to the pads, so they have to exist first.
+    let pads = if options.targets_model_3d() {
+        crate::kicad::footprint_converter::build_ki_footprint(&component_data, "placement")
+            .map(|footprint| crate::kicad::footprint_converter::model_pads(&footprint))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut placement = None;
     let mut model = None;
     if options.targets_model_3d() {
         let started = Instant::now();
+        let record = lceda_transform_record(lceda, lcsc_id).await;
         model = Some(
             convert_3d_model(
                 options,
@@ -499,11 +430,18 @@ async fn export_one_kicad_component(
                 manager,
                 lcsc_id,
                 model_status,
-                models,
+                &mut placement,
+                &pads,
+                record,
             )
             .await?,
         );
         timings.model_3d = started.elapsed();
+    }
+    if options.targets_footprint() {
+        let started = Instant::now();
+        convert_footprint(options, &component_data, manager, lcsc_id, placement)?;
+        timings.footprint = started.elapsed();
     }
 
     Ok(KicadExportedComponent {
@@ -512,6 +450,29 @@ async fn export_one_kicad_component(
         timings,
         model,
     })
+}
+
+/// EasyEDA's own placement record, read from the pro footprint document's
+/// `3D Model Transform` attribute — the same record the Altium export places models
+/// with. The standard footprint's `outline3D` node is what `ComponentData` carries,
+/// and it is stale for a number of parts (C110775, C428472, C393939), so it is only
+/// the fallback when the search cannot be reached.
+async fn lceda_transform_record(
+    client: &LcedaClient,
+    lcsc_id: &str,
+) -> Option<crate::model_placement::Record> {
+    let record = async {
+        let item = client.select_item(lcsc_id, 1).await.ok()?;
+        let text = nested_string(&item.raw, &["attributes", "3D Model Transform"])?;
+        crate::model_placement::record_from_transform(&text)
+    }
+    .await;
+    if record.is_none() {
+        log::debug!(
+            "{lcsc_id}: no 3D Model Transform in the search result; falling back to the footprint outline record"
+        );
+    }
+    record
 }
 
 pub(crate) async fn apply_requested_metadata(
@@ -540,6 +501,62 @@ fn validate_batch_options(options: &KicadBatchOptions) -> Result<()> {
     }
     validate_targets(&options.export)?;
     validate_library_options(&options.library)
+}
+
+/// Refuses to write into a library that is already there unless the caller
+/// asked to append — the same rule, and the same reason, as the Altium export
+/// refusing an existing merged library.
+///
+/// The writers themselves add what is missing to an existing library and leave
+/// the rest alone, which *is* the append behaviour, so without this check the
+/// flag would mean nothing on this path: exporting into a directory that
+/// already holds a library would quietly merge the two.
+fn reject_existing_library(options: &KicadBatchOptions, manager: &LibraryManager) -> Result<()> {
+    if options.append {
+        return Ok(());
+    }
+
+    let full = options.export.full;
+    let mut existing = Vec::new();
+    if options.export.symbol || full {
+        let path = manager.get_symbol_lib_path();
+        if path.exists() {
+            existing.push(path.display().to_string());
+        }
+    }
+    if options.export.footprint || full {
+        let dir = manager.footprint_lib_dir();
+        if holds_extension(dir, "kicad_mod") {
+            existing.push(dir.display().to_string());
+        }
+    }
+    if options.export.model_3d || full {
+        let dir = manager.model_lib_dir();
+        if holds_extension(dir, "step") {
+            existing.push(dir.display().to_string());
+        }
+    }
+
+    if existing.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::Other(format!(
+        "KiCad library already exists: {}. Turn on Append to add components to it, or choose another library name.",
+        existing.join(", ")
+    )))
+}
+
+/// Whether a directory holds at least one file with this extension, which is
+/// what makes it an existing library rather than an empty directory the export
+/// may as well fill.
+fn holds_extension(dir: &Path, extension: &str) -> bool {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry.path().extension().and_then(|value| value.to_str()) == Some(extension)
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn validate_targets(options: &KicadExportOptions) -> Result<()> {
@@ -624,6 +641,7 @@ fn generated_files_for(manager: &LibraryManager, options: &KicadExportOptions) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::KicadVersion;
 
     #[test]
     fn rejects_empty_target_selection() {
@@ -634,6 +652,8 @@ mod tests {
             full: false,
             force: false,
             project_relative: false,
+            kicad_version: KicadVersion::V6,
+            models: Default::default(),
         };
 
         let err = validate_targets(&export).unwrap_err().to_string();
@@ -659,6 +679,170 @@ mod tests {
         validate_lcsc_id("C2040").unwrap();
         validate_lcsc_id("c2040").unwrap();
         assert!(validate_lcsc_id("C20A40").is_err());
+    }
+
+    #[test]
+    fn the_checkpoint_covers_an_id_whether_or_not_force_is_on() {
+        // `pending_ids` has no force argument on purpose: the checkpoint is the
+        // record of what has been exported, and force only says to replace what
+        // is there. Passing force in was what made a repeat export redo all of
+        // it.
+        let completed: HashSet<String> = ["C2040".to_string()].into_iter().collect();
+
+        let (pending, skipped) =
+            pending_ids(vec!["c2040".to_string(), "C42".to_string()], &completed);
+
+        assert_eq!(
+            skipped, 1,
+            "the exported id is skipped, whatever force says"
+        );
+        assert_eq!(pending, vec!["C42".to_string()]);
+    }
+
+    #[test]
+    fn the_checkpoint_is_named_for_its_library() {
+        let export = KicadExportOptions {
+            symbol: false,
+            footprint: false,
+            model_3d: false,
+            full: true,
+            force: false,
+            project_relative: false,
+            kicad_version: KicadVersion::V6,
+            models: Default::default(),
+        };
+
+        let path = kicad_checkpoint_path("lib", Path::new("out"), &export)
+            .to_string_lossy()
+            .to_string();
+
+        assert!(path.contains("lib"), "{path}");
+        assert!(path.contains("symbol_footprint_3d"), "{path}");
+    }
+
+    #[test]
+    fn a_checkpoint_only_counts_while_its_library_is_there() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let output = std::env::temp_dir().join(format!("seex_kicad_present_{stamp}"));
+        let manager = LibraryManager::from_options(&KicadLibraryOptions {
+            output: output.clone(),
+            library_name: Some("lib".to_string()),
+            symbol_lib: None,
+            footprint_lib: None,
+            model_lib: None,
+        })
+        .unwrap();
+        let options = KicadBatchOptions {
+            ids: vec!["C2040".to_string()],
+            library: KicadLibraryOptions {
+                output: output.clone(),
+                library_name: Some("lib".to_string()),
+                symbol_lib: None,
+                footprint_lib: None,
+                model_lib: None,
+            },
+            export: KicadExportOptions {
+                symbol: true,
+                footprint: true,
+                model_3d: false,
+                full: false,
+                force: false,
+                project_relative: false,
+                kicad_version: KicadVersion::V6,
+                models: Default::default(),
+            },
+            english_metadata: false,
+            parallel: 1,
+            continue_on_error: false,
+            append: true,
+            progress: None,
+        };
+
+        assert!(
+            !library_present(&options, &manager),
+            "nothing is written yet"
+        );
+
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(manager.get_symbol_lib_path(), "(kicad_symbol_lib)").unwrap();
+        assert!(
+            library_present(&options, &manager),
+            "the library is there now"
+        );
+
+        std::fs::remove_file(manager.get_symbol_lib_path()).unwrap();
+        assert!(
+            !library_present(&options, &manager),
+            "deleting the library is how the user asks for it all again"
+        );
+
+        let _ = std::fs::remove_dir_all(&output);
+    }
+
+    #[test]
+    fn an_existing_library_is_only_written_into_when_appending() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let output = std::env::temp_dir().join(format!("seex_kicad_append_{stamp}"));
+        let library = KicadLibraryOptions {
+            output: output.clone(),
+            library_name: Some("lib".to_string()),
+            symbol_lib: None,
+            footprint_lib: None,
+            model_lib: None,
+        };
+        let manager = LibraryManager::from_options(&library).unwrap();
+        let options = |append: bool| KicadBatchOptions {
+            ids: vec!["C2040".to_string()],
+            library: KicadLibraryOptions {
+                output: output.clone(),
+                library_name: Some("lib".to_string()),
+                symbol_lib: None,
+                footprint_lib: None,
+                model_lib: None,
+            },
+            export: KicadExportOptions {
+                symbol: true,
+                footprint: true,
+                model_3d: false,
+                full: false,
+                force: false,
+                project_relative: false,
+                kicad_version: KicadVersion::V6,
+                models: Default::default(),
+            },
+            english_metadata: false,
+            parallel: 1,
+            continue_on_error: false,
+            append,
+            progress: None,
+        };
+
+        // Nothing there yet: both modes may write.
+        reject_existing_library(&options(false), &manager).unwrap();
+
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(manager.get_symbol_lib_path(), "(kicad_symbol_lib)").unwrap();
+        std::fs::create_dir_all(manager.footprint_lib_dir()).unwrap();
+        std::fs::write(
+            manager.footprint_lib_dir().join("Part_C1.kicad_mod"),
+            "(footprint \"Part_C1\")",
+        )
+        .unwrap();
+
+        let refused = reject_existing_library(&options(false), &manager)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("already exists"), "{refused}");
+        assert!(refused.contains("Append"), "{refused}");
+        reject_existing_library(&options(true), &manager).unwrap();
+
+        let _ = std::fs::remove_dir_all(&output);
     }
 
     #[test]

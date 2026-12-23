@@ -1,17 +1,28 @@
-﻿pub mod altium;
+pub mod altium;
 pub mod app;
 pub mod batch;
+pub mod bom;
 pub mod cadence;
 pub mod cli;
 pub mod easyeda;
 pub mod error;
+pub mod extract;
 pub mod kicad;
 pub mod lceda;
 pub mod lcsc;
+mod libraries;
+pub mod library_catalog;
+pub mod library_edit;
+#[cfg(test)]
+mod library_tests;
+pub mod library_tools;
+mod merge_publish;
 pub mod metadata;
+pub mod model_placement;
 pub mod progress;
 pub mod step_logo;
 pub mod step_model;
+pub mod text_export;
 pub mod util;
 
 pub use altium::{footprint, merge, pcblib, schlib};

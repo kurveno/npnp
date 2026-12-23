@@ -15,12 +15,12 @@ use crate::altium::workflow::{
 use crate::batch::{BatchOptions, discover_altium_library_name, export_batch, parse_lcsc_ids};
 use crate::cadence::{CadenceBatchOptions, CadenceExportOptions, export_cadence_batch};
 use crate::cli::{AltiumCommands, CadenceCommands, Cli, Commands, KicadCommands};
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::kicad::{
-    KicadBatchOptions, KicadExportOptions, KicadLibraryOptions, KicadSingleOptions,
-    export_kicad_batch, export_kicad_single,
+    KicadBatchOptions, KicadExportOptions, KicadLibraryOptions, export_kicad_batch,
 };
 use crate::lceda::LcedaClient;
+use crate::step_model::ModelCleanup;
 use crate::util::display_path;
 
 pub async fn run_from_env() -> i32 {
@@ -106,8 +106,9 @@ pub async fn run_cli(cli: Cli, invoked_as: &str) -> Result<()> {
                 })?;
                 let content = std::fs::read_to_string(&input)?;
                 let ids = parse_lcsc_ids(&content);
-                export_models(&client, ids, output, parallel, force, models).await?;
+                export_models(&client, ids, output, parallel, force, Arc::clone(&models)).await?;
             }
+            print_cleanup(&models);
         }
         Commands::DownloadObj {
             keyword,
@@ -138,6 +139,15 @@ pub async fn run_cli(cli: Cli, invoked_as: &str) -> Result<()> {
         Commands::Altium(command) => run_altium_command(&client, command).await?,
         Commands::Kicad(command) => run_kicad_command(command).await?,
         Commands::Cadence(command) => run_cadence_command(command).await?,
+        Commands::Bom {
+            input,
+            output,
+            language,
+            force,
+        } => {
+            crate::bom::export(&input, &output, language.uses_english_metadata(), force).await?;
+        }
+        Commands::Library(command) => crate::libraries::run(command)?,
         Commands::Merge {
             input,
             output,
@@ -283,6 +293,9 @@ async fn run_altium_command(client: &LcedaClient, command: AltiumCommands) -> Re
         output,
         schlib,
         pcblib,
+        stroke_color,
+        fill_color,
+        separate,
         full,
         append,
         library_name,
@@ -307,9 +320,8 @@ async fn run_altium_command(client: &LcedaClient, command: AltiumCommands) -> Re
                 &output,
                 force,
                 language.uses_english_metadata(),
-                // The same stroke and fill the plain `export_schlib` uses.
-                0x68380B,
-                0xE0FFFF,
+                crate::batch::color_bgr(stroke_color),
+                crate::batch::fill_bgr(fill_color.0),
             )
             .await?;
             println!("SchLib saved: {}", display_path(&path));
@@ -317,6 +329,7 @@ async fn run_altium_command(client: &LcedaClient, command: AltiumCommands) -> Re
         if targets.pcblib {
             let path = export_pcblib(client, &item, &output, force, &models).await?;
             println!("PcbLib saved: {}", display_path(&path));
+            print_cleanup(&models);
         }
         return Ok(());
     }
@@ -337,7 +350,10 @@ async fn run_altium_command(client: &LcedaClient, command: AltiumCommands) -> Re
             schlib,
             pcblib,
             full: full || (!schlib && !pcblib),
-            merge: true,
+            merge: !separate,
+            schematic_stroke_color: stroke_color,
+            schematic_fill_color: fill_color.0,
+            progress: None,
             append,
             library_name,
             parallel,
@@ -349,8 +365,30 @@ async fn run_altium_command(client: &LcedaClient, command: AltiumCommands) -> Re
     )
     .await?;
     print_altium_summary(&summary);
+    if pcblib || full || !schlib {
+        print_cleanup(&models);
+    }
 
     Ok(())
+}
+
+fn print_cleanup(models: &ModelCleanup) {
+    for line in models.summary_lines() {
+        println!("{line}");
+    }
+}
+
+fn component_ids(
+    component: Option<String>,
+    input: Option<std::path::PathBuf>,
+) -> Result<Vec<String>> {
+    match (component, input) {
+        (Some(id), None) => Ok(vec![id.trim().to_ascii_uppercase()]),
+        (None, Some(path)) => Ok(parse_lcsc_ids(&std::fs::read_to_string(path)?)),
+        _ => Err(AppError::Other(
+            "provide a component ID or use -i <FILE>".into(),
+        )),
+    }
 }
 
 async fn run_kicad_command(command: KicadCommands) -> Result<()> {
@@ -363,75 +401,75 @@ async fn run_kicad_command(command: KicadCommands) -> Result<()> {
         full,
         output,
         append,
-        library_name,
+        mut library_name,
         parallel,
         force,
         project_relative,
+        register,
         language,
         keep_model_logo,
     } = command;
-    if append && component.is_some() {
-        return Err(crate::error::AppError::Other(
-            "--append requires -i because it is intended for multi-component exports".into(),
-        ));
-    }
+    let single = component.is_some();
+    let ids = component_ids(component, input)?;
     let full = full || (!symbol && !footprint && !model_3d);
-    if let Some(component_id) = component {
-        let summary = export_kicad_single(KicadSingleOptions {
-            lcsc_id: component_id,
-            library: KicadLibraryOptions {
-                output,
-                library_name,
-                symbol_lib: None,
-                footprint_lib: None,
-                model_lib: None,
-            },
-            export: kicad_export_options(
-                symbol,
-                footprint,
-                model_3d,
-                full,
-                force,
-                project_relative,
-            ),
-            english_metadata: language.uses_english_metadata(),
-            models: Arc::new(crate::step_model::ModelCleanup::new(!keep_model_logo)),
-        })
-        .await?;
-        print_kicad_summary("KiCad export complete", &summary);
-        return Ok(());
-    }
-    let input = input.ok_or_else(|| {
-        crate::error::AppError::Other(
-            "provide a component ID or use -i <FILE> for multiple components".into(),
-        )
-    })?;
-    let content = std::fs::read_to_string(&input)?;
-    let ids = parse_lcsc_ids(&content);
     let (symbol_lib, footprint_lib, model_lib) = if append {
-        crate::kicad::discover_append_libraries(&output, library_name.as_deref())?
+        let paths = crate::kicad::discover_append_libraries(&output, library_name.as_deref())?;
+        let names: std::collections::BTreeSet<_> = [&paths.0, &paths.1, &paths.2]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.file_stem()?.to_str())
+            .collect();
+        if names.len() > 1 {
+            return Err(AppError::Other(
+                "KiCad append targets have different names. Use --name to select one library."
+                    .into(),
+            ));
+        }
+        library_name = names.first().map(|name| name.to_string());
+        paths
     } else {
         (None, None, None)
     };
+    let library = KicadLibraryOptions {
+        output,
+        library_name,
+        symbol_lib,
+        footprint_lib,
+        model_lib,
+    };
+    let name = crate::kicad::LibraryManager::from_options(&library)?
+        .lib_name()
+        .to_owned();
+    let models = Arc::new(ModelCleanup::new(!keep_model_logo));
+    let (bar, progress) = progress_bar();
     let summary = export_kicad_batch(KicadBatchOptions {
         ids,
-        library: KicadLibraryOptions {
-            output,
-            library_name,
-            symbol_lib,
-            footprint_lib,
-            model_lib,
+        library,
+        export: KicadExportOptions {
+            symbol,
+            footprint,
+            model_3d,
+            full,
+            force,
+            project_relative,
+            kicad_version: crate::cli::KicadVersion::V6,
+            models: Arc::clone(&models),
         },
-        export: kicad_export_options(symbol, footprint, model_3d, full, force, project_relative),
         english_metadata: language.uses_english_metadata(),
         parallel,
-        continue_on_error: true,
-        append,
-        models: Arc::new(crate::step_model::ModelCleanup::new(!keep_model_logo)),
+        continue_on_error: !single,
+        append: append || single,
+        progress: Some(progress),
     })
     .await?;
+    bar.finish_and_clear();
     print_kicad_summary("KiCad export complete", &summary);
-
+    if full || model_3d {
+        print_cleanup(&models);
+    }
+    if register && summary.success + summary.skipped > 0 {
+        crate::libraries::register(&summary.output, &name)?;
+    }
     Ok(())
 }
 
@@ -450,23 +488,16 @@ async fn run_cadence_command(command: CadenceCommands) -> Result<()> {
         force,
         keep_model_logo,
         language,
+        native,
+        cadence_root,
+        allegro_product,
+        olb,
+        footprint_dir,
+        padstack_dir,
+        model_dir,
+        new_library,
     } = command;
-    if append && component.is_some() {
-        return Err(crate::error::AppError::Other(
-            "--append requires -i because it is intended for multi-component exports".into(),
-        ));
-    }
-    let ids = match component {
-        Some(component_id) => vec![component_id],
-        None => {
-            let input = input.ok_or_else(|| {
-                crate::error::AppError::Other(
-                    "provide a component ID or use -i <FILE> for multiple components".into(),
-                )
-            })?;
-            parse_lcsc_ids(&std::fs::read_to_string(&input)?)
-        }
-    };
+    let ids = component_ids(component, input)?;
     let library_name = library_name.unwrap_or_else(|| {
         output
             .file_name()
@@ -474,24 +505,8 @@ async fn run_cadence_command(command: CadenceCommands) -> Result<()> {
             .unwrap_or("cadence_lib")
             .to_string()
     });
-    let bar = ProgressBar::new(0);
-    bar.set_style(
-        ProgressStyle::with_template("{spinner:.green} [{bar:24.cyan/blue}] {pos}/{len} | {msg}")
-            .expect("valid Cadence progress template")
-            .progress_chars("##-"),
-    );
-    bar.enable_steady_tick(Duration::from_millis(250));
-    let progress_bar = bar.clone();
-    let progress: crate::progress::ExportProgressCallback =
-        Arc::new(move |done, total, message| {
-            if progress_bar.length() != Some(total as u64) {
-                progress_bar.set_length(total as u64);
-            }
-            progress_bar.set_position(done as u64);
-            progress_bar.set_message(message.to_string());
-        });
-
-    let summary = export_cadence_batch(CadenceBatchOptions {
+    let (bar, progress) = progress_bar();
+    let options = CadenceBatchOptions {
         ids,
         output: output.clone(),
         library_name,
@@ -501,15 +516,27 @@ async fn run_cadence_command(command: CadenceCommands) -> Result<()> {
             model_3d,
             full: full || (!symbol && !footprint && !model_3d),
             force,
+            keep_model_logo,
+            new_library,
         },
         english_metadata: language.uses_english_metadata(),
         parallel,
         continue_on_error: true,
-        append,
-        models: Arc::new(crate::step_model::ModelCleanup::new(!keep_model_logo)),
+        cadence_root,
+        allegro_product,
+        paths: crate::cadence::CadencePaths {
+            olb,
+            footprints: footprint_dir,
+            padstacks: padstack_dir,
+            models: model_dir,
+        },
         progress: Some(progress),
-    })
-    .await?;
+    };
+    let summary = if native {
+        export_cadence_batch(options).await?
+    } else {
+        crate::cadence::workflow::export_sources(options, append).await?
+    };
     bar.finish_and_clear();
 
     println!(
@@ -517,10 +544,11 @@ async fn run_cadence_command(command: CadenceCommands) -> Result<()> {
         summary.total, summary.skipped, summary.success, summary.failed
     );
     println!(
-        "Symbols: {} | Footprints: {} (from IPC-7352: {}) | 3D models: written {} skipped {} missing {}",
-        summary.symbols_written,
-        summary.footprints_written,
-        summary.footprints_ipc,
+        "Symbols: {} | Footprints: {} (linked {}) | 3D models: reused {} written {} skipped {} missing {}",
+        summary.parts_added,
+        summary.footprints_built,
+        summary.footprints_linked,
+        summary.models_from_library,
         summary.models_written,
         summary.models_skipped,
         summary.models_missing
@@ -534,6 +562,11 @@ async fn run_cadence_command(command: CadenceCommands) -> Result<()> {
     }
     for detail in &summary.failure_details {
         println!("  {detail}");
+    }
+    if native {
+        for line in &summary.placements {
+            println!("{line}");
+        }
     }
     for note in &summary.notes {
         println!("Note: {note}");
@@ -557,22 +590,25 @@ impl AltiumTargets {
     }
 }
 
-fn kicad_export_options(
-    symbol: bool,
-    footprint: bool,
-    model_3d: bool,
-    full: bool,
-    force: bool,
-    project_relative: bool,
-) -> KicadExportOptions {
-    KicadExportOptions {
-        symbol,
-        footprint,
-        model_3d,
-        full,
-        force,
-        project_relative,
-    }
+fn progress_bar() -> (ProgressBar, crate::progress::ExportProgressCallback) {
+    let bar = ProgressBar::new(0);
+    bar.set_style(
+        ProgressStyle::with_template("{spinner:.green} [{bar:24.cyan/blue}] {pos}/{len} | {msg}")
+            .expect("valid progress template")
+            .progress_chars("##-"),
+    );
+    bar.enable_steady_tick(Duration::from_millis(250));
+    let progress_bar = bar.clone();
+    let progress: crate::progress::ExportProgressCallback =
+        Arc::new(move |done, total, message| {
+            if progress_bar.length() != Some(total as u64) {
+                progress_bar.set_length(total as u64);
+            }
+            progress_bar.set_position(done as u64);
+            progress_bar.set_message(message.to_string());
+        });
+
+    (bar, progress)
 }
 
 fn print_altium_summary(summary: &crate::batch::BatchSummary) {
@@ -773,6 +809,32 @@ fn prompt_examples(invoked_as: &str) -> String {
     ));
     lines.push(String::new());
 
+    lines.push(heading("Customize Altium schematic colors"));
+    lines.push(command_line(
+        format!("  {command} altium C2040 --schlib --stroke-color 0B3868 --fill-color none"),
+        &["C2040", "0B3868"],
+    ));
+    lines.push(heading("Register KiCad libraries after export"));
+    lines.push(command_line(
+        format!("  {command} kicad -i ids.txt -o kicad_libs --name MyParts --register"),
+        &["ids.txt", "kicad_libs", "MyParts"],
+    ));
+    lines.push(heading(
+        "Build native libraries with installed Cadence SPB tools",
+    ));
+    lines.push(command_line(
+        format!("  {command} cadence -i ids.txt --native --name MyParts"),
+        &["ids.txt", "MyParts"],
+    ));
+    lines.push(heading("List local libraries and export a BOM"));
+    lines.push(command_line(
+        format!("  {command} library list -i kicad_libs"),
+        &["kicad_libs"],
+    ));
+    lines.push(command_line(
+        format!("  {command} bom -i ids.txt -o bom.csv"),
+        &["ids.txt", "bom.csv"],
+    ));
     lines.join("\n")
 }
 

@@ -1,13 +1,13 @@
 [package]
 name = "npnp"
-version = "3.1.0"
+version = "4.0.0"
 edition = "2024"
 autobins = false
 authors = ["ref42 <ybinlew@gmail.com>"]
-description = "Normalize Pin Net Pad (npnp): pure Rust LCEDA/EasyEDA downloader and Altium/KiCad library exporter"
+description = "Normalize Pin Net Pad (npnp): a Rust CLI for LCEDA/EasyEDA downloads and Altium, KiCad and Cadence exports"
 readme = "README.md"
 license-file = "LICENSE"
-repository = "https://github.com/ref42/npnp"
+repository = "https://github.com/kurveno/npnp"
 documentation = "https://docs.rs/npnp"
 keywords = ["altium", "easyeda", "lcsc", "eda", "kicad"]
 categories = ["command-line-utilities"]
@@ -17,7 +17,6 @@ include = [
     "README.md",
     "README.en.md",
     "LICENSE",
-    "assets/**",
     "imgs/**",
     "src/**",
     "tests/**",
@@ -40,15 +39,17 @@ name = "npnp"
 path = "src/main.rs"
 
 [dependencies]
-encoding_rs = "0.8.42"
-cfb = "0.15.0"
-clap = { version = "4.6.7", features = ["derive"] }
+encoding_rs = "0.8.44"
+cfb = "0.17.0"
+chrono = "0.4.46"
+clap = { version = "4.6.10", features = ["derive"] }
+earcutr = "0.5.0"
 futures-util = "0.3.34"
 indicatif = "0.18.6"
-log = "0.4.34"
-regex = "1.13.1"
+log = "0.4.35"
+regex = "1.13.2"
 reqwest = { version = "0.13.5", features = ["json", "stream", "gzip"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time"] }

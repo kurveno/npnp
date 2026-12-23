@@ -5,9 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[derive(Debug, Parser)]
 #[command(name = "npnp")]
 #[command(version)]
-#[command(
-    about = "Normalize Pin Net Pad (npnp) - pure Rust EDA library exporter, @Ref42,https://github.com/ref42/npnp"
-)]
+#[command(about = "Normalize Pin Net Pad — the seex CLI for Altium, KiCad and Cadence")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -46,7 +44,7 @@ pub enum Commands {
     /// Download one or more 3D STEP models
     #[command(name = "model")]
     Model {
-        /// Component ID or search keyword (use -i for multiple components)
+        /// LCSC ID (use -i for multiple components)
         component: Option<String>,
         /// Read component IDs from any plain-text file
         #[arg(long, short = 'i', value_name = "FILE", conflicts_with = "component")]
@@ -99,8 +97,23 @@ pub enum Commands {
     Altium(AltiumCommands),
     /// Export KiCad libraries from one component or an ID file
     Kicad(KicadCommands),
-    /// Export Cadence (OrCAD Capture / Allegro) sources from one component or an ID file
+    /// Export Capture XML and Allegro SKILL, or build native Cadence libraries
     Cadence(CadenceCommands),
+    /// Write a CSV or Markdown bill of materials from an ID file
+    Bom {
+        #[arg(short, long)]
+        input: PathBuf,
+        #[arg(short, long, default_value = "bom.csv")]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value_t = MetadataLanguage::Auto)]
+        language: MetadataLanguage,
+        /// Replace an existing report
+        #[arg(long)]
+        force: bool,
+    },
+    /// Browse, inspect and manage local libraries
+    #[command(subcommand)]
+    Library(LibraryCommands),
     /// Merge existing Altium or KiCad libraries from a directory
     Merge {
         /// Directory containing the libraries to merge
@@ -140,7 +153,16 @@ pub struct AltiumCommands {
     /// Append components to existing libraries in the output directory
     #[arg(long)]
     pub append: bool,
-    /// Library base name (defaults from the output directory)
+    /// Write separate component libraries for a batch
+    #[arg(long, requires = "input", conflicts_with_all = ["append", "library_name"])]
+    pub separate: bool,
+    /// Schematic stroke in hexadecimal RGB
+    #[arg(long, value_name = "RRGGBB", default_value = "0B3868", value_parser = parse_rgb)]
+    pub stroke_color: [u8; 3],
+    /// Schematic body fill in hexadecimal RGB, or none for transparent
+    #[arg(long, value_name = "RRGGBB|none", default_value = "FFFFE0", value_parser = parse_fill)]
+    pub fill_color: FillColor,
+    /// Merged library name (defaults to the input file stem)
     #[arg(long = "name", value_name = "NAME")]
     pub library_name: Option<String>,
     /// Maximum number of component exports to run at once
@@ -159,7 +181,7 @@ pub struct AltiumCommands {
 
 #[derive(Debug, Args)]
 pub struct KicadCommands {
-    /// Component ID or search keyword (use -i for multiple components)
+    /// LCSC ID (use -i for multiple components)
     pub component: Option<String>,
     /// Text file containing component IDs to export
     #[arg(long, short = 'i', value_name = "FILE", conflicts_with = "component")]
@@ -194,6 +216,9 @@ pub struct KicadCommands {
     /// Use project-relative KIPRJMOD paths for 3D model references
     #[arg(long)]
     pub project_relative: bool,
+    /// Register the exported library in the newest local KiCad settings
+    #[arg(long)]
+    pub register: bool,
     /// Metadata language: auto, en, or zh
     #[arg(long, value_enum, default_value_t = MetadataLanguage::Auto)]
     pub language: MetadataLanguage,
@@ -204,7 +229,7 @@ pub struct KicadCommands {
 
 #[derive(Debug, Args)]
 pub struct CadenceCommands {
-    /// Component ID or search keyword (use -i for multiple components)
+    /// LCSC ID (use -i for multiple components)
     pub component: Option<String>,
     /// Text file containing component IDs to export
     #[arg(long, short = 'i', value_name = "FILE", conflicts_with = "component")]
@@ -221,10 +246,34 @@ pub struct CadenceCommands {
     /// Export everything: symbols, footprints and 3D models
     #[arg(long)]
     pub full: bool,
-    /// Output directory for the Cadence sources
+    /// Output directory for Cadence sources or native libraries
     #[arg(long, short = 'o', default_value = "cadence_libs")]
     pub output: PathBuf,
-    /// Add to the library already in the output directory
+    /// Run installed Cadence SPB tools to build .olb, .dra, .psm and .pad files
+    #[arg(long)]
+    pub native: bool,
+    /// SPB installation directory (otherwise auto-detected)
+    #[arg(long, requires = "native", value_name = "DIR")]
+    pub cadence_root: Option<PathBuf>,
+    /// Allegro product name for headless sessions
+    #[arg(long, requires = "native")]
+    pub allegro_product: Option<String>,
+    /// Capture .olb file or directory, optionally using {lib} and {category}
+    #[arg(long, requires = "native")]
+    pub olb: Option<String>,
+    /// Directory for Allegro drawings and package symbols
+    #[arg(long, requires = "native")]
+    pub footprint_dir: Option<String>,
+    /// Directory for Allegro padstacks (defaults to the footprint directory)
+    #[arg(long, requires = "native")]
+    pub padstack_dir: Option<String>,
+    /// STEP directory, optionally using {lib} and {model_category}
+    #[arg(long, requires = "native")]
+    pub model_dir: Option<String>,
+    /// Create a fresh Capture library beside an existing one
+    #[arg(long, requires = "native", conflicts_with = "append")]
+    pub new_library: bool,
+    /// Add to existing sources (native builds merge by default)
     #[arg(long)]
     pub append: bool,
     /// Library base name (defaults from the output directory)
@@ -242,6 +291,70 @@ pub struct CadenceCommands {
     /// Metadata language: auto, en, or zh
     #[arg(long, value_enum, default_value_t = MetadataLanguage::Auto)]
     pub language: MetadataLanguage,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LibraryCommands {
+    /// List libraries and their parts up to three directories deep
+    List {
+        #[arg(short, long, default_value = ".")]
+        input: PathBuf,
+    },
+    /// Inspect a .SchLib, .PcbLib, .kicad_sym or .kicad_mod file
+    Inspect {
+        file: PathBuf,
+        /// Write a CSV or Markdown report instead of printing
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Replace an existing report
+        #[arg(long, requires = "output")]
+        force: bool,
+    },
+    /// Register a KiCad library in the newest local KiCad settings
+    Register {
+        /// Directory containing the library
+        #[arg(short, long)]
+        input: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
+    /// Preview removal of parts and their unused footprints and models
+    Remove {
+        /// Symbol or PCB library file, or .pretty directory
+        library: PathBuf,
+        /// Exact part names or LCSC IDs
+        #[arg(required = true)]
+        parts: Vec<String>,
+        /// Apply the removal in place
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FillColor(pub Option<[u8; 3]>);
+
+fn parse_rgb(value: &str) -> Result<[u8; 3], String> {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected six hexadecimal digits (RRGGBB)".into());
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).unwrap().to_be_bytes();
+    Ok([r, g, b])
+}
+
+fn parse_fill(value: &str) -> Result<FillColor, String> {
+    if value.eq_ignore_ascii_case("none") {
+        Ok(FillColor(None))
+    } else {
+        parse_rgb(value).map(|rgb| FillColor(Some(rgb)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KicadVersion {
+    V5,
+    V6,
 }
 
 #[cfg(test)]
