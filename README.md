@@ -23,7 +23,7 @@
 
 ## 🚀 快速开始
 
-从 [Releases](https://github.com/kurveno/npnp/releases) 下载对应平台的程序并加入 `PATH`，或用 `cargo install npnp` 安装已发布的版本。在当前源码目录运行 `cargo build --release --locked` 可以构建本分支的功能。生成的可执行文件为 `target/release/npnp`，Windows 下为 `npnp.exe`。
+从 [Releases](https://github.com/kurveno/npnp/releases) 下载对应平台的程序并加入 `PATH`。预编译包支持 Windows x64 / ARM、Linux x64 / ARM 和 Apple 芯片 Mac（aarch64）。也可以用 `cargo install npnp` 安装已发布的版本。在当前源码目录运行 `cargo build --release --locked` 可以构建本分支的功能。生成的可执行文件为 `target/release/npnp`，Windows 下为 `npnp.exe`。
 
 先搜索元件，再导出到 KiCad。`npnp p` 会打印常用示例，`npnp kicad --help` 等命令可查看完整选项。
 

@@ -23,7 +23,7 @@
 
 ## 🚀 Quick start
 
-Download a binary from [Releases](https://github.com/kurveno/npnp/releases) and put it on your `PATH`, or install the published crate with `cargo install npnp`. To use the features in this checkout, run `cargo build --release --locked` from the repository root. The binary is `target/release/npnp` or `target/release/npnp.exe` on Windows.
+Download a binary from [Releases](https://github.com/kurveno/npnp/releases) and put it on your `PATH`. Prebuilt packages are available for Windows x64 / ARM, Linux x64 / ARM, and Apple Silicon Macs (aarch64). You can also install the published crate with `cargo install npnp`. To use the features in this checkout, run `cargo build --release --locked` from the repository root. The binary is `target/release/npnp` or `target/release/npnp.exe` on Windows.
 
 Search for a part and export it to KiCad. Run `npnp p` for more examples or `npnp kicad --help` for the full list of KiCad options.
 

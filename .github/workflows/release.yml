@@ -46,13 +46,8 @@ jobs:
             asset_suffix: linux-aarch64
             binary: npnp
             archive: tar.gz
-          # Build both macOS architectures on Intel to avoid Apple silicon runner
-          # capacity constraints. The ARM target is cross-compiled for packaging.
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            asset_suffix: macos-x86_64
-            binary: npnp
-            archive: tar.gz
+          # Ship Apple Silicon only. The Intel runner is just a cross-compilation host,
+          # avoiding the capacity constraints of Apple silicon hosted runners.
           - os: macos-15-intel
             target: aarch64-apple-darwin
             asset_suffix: macos-aarch64
