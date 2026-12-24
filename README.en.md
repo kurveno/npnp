@@ -219,7 +219,7 @@ Thanks to [easyeda2kicad](https://github.com/uPesy/easyeda2kicad.py) for inspira
 
 ## 📄 License
 
-[npnp by Ref42](https://github.com/ref42/npnp) uses the [npnp Non-Commercial Share-Alike License 1.0](LICENSE). The exporters, model processing, library management code and illustrations adapted from [seex by kurveno](https://github.com/kurveno/seex) retain the seex terms in [LICENSE](LICENSE). This project connects those features to CLI commands and preserves standalone Cadence source export. Third-party Rust crates retain their respective licenses.
+[npnp by kurveno](https://github.com/kurveno/npnp) uses the [npnp Non-Commercial Share-Alike License 1.0](LICENSE). The exporters, model processing, library management code and illustrations adapted from [seex by kurveno](https://github.com/kurveno/seex) retain the seex terms in [LICENSE](LICENSE). This project connects those features to CLI commands and preserves standalone Cadence source export. Third-party Rust crates retain their respective licenses.
 
 ## ©️ Copyright Notice
 

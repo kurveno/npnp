@@ -219,7 +219,7 @@ npnp library remove kicad_libs/MyParts.kicad_sym C2040 --apply
 
 ## 📄 许可证
 
-[npnp by Ref42](https://github.com/ref42/npnp) 使用 [npnp 非商业相同方式共享许可证 1.0](LICENSE)。从 [seex by kurveno](https://github.com/kurveno/seex) 移植的导出、模型处理和库管理代码及插图保留 [LICENSE](LICENSE) 中的 seex 条款。本项目将这些功能接入命令行，并保留独立的 Cadence 源文件导出。第三方 Rust 依赖遵循各自的许可证。
+[npnp by kurveno](https://github.com/kurveno/npnp) 使用 [npnp 非商业相同方式共享许可证 1.0](LICENSE)。从 [seex by kurveno](https://github.com/kurveno/seex) 移植的导出、模型处理和库管理代码及插图保留 [LICENSE](LICENSE) 中的 seex 条款。本项目将这些功能接入命令行，并保留独立的 Cadence 源文件导出。第三方 Rust 依赖遵循各自的许可证。
 
 ## ©️ 版权声明
 
